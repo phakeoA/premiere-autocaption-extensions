@@ -13,7 +13,7 @@ name because it is a module that also calibrates itself.
 
     python tools/check_all.py [--quick]
 
---quick skips the two that need the speech model and a real transcription run.
+--quick skips the one that needs the speech model and a real transcription run.
 Exit 0 only if every one of them exits 0.
 """
 
@@ -36,7 +36,8 @@ EXTRA = [("font_metrics.py", ["--selftest"])]
 WHAT_EACH_COVERS = {
     "check_jsx.py": "ES3 syntax + every ac*() call in host.jsx resolves",
     "check_panel_args.py": "panel<->Python flags, no console windows, "
-                           "panel<->host.jsx names and reply shapes, element ids",
+                           "panel<->host.jsx names and reply shapes, element ids, "
+                           "each control's slider/field/default agreeing",
     "check_contrast.py": "every colour pair in the panel, measured against WCAG",
     "check_style_mogrt.py": "the bake layer writes the bytes it means to",
     "check_caption_fit.py": "no caption is wider than its template's box",

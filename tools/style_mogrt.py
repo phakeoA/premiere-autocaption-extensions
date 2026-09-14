@@ -351,9 +351,26 @@ def _sheet_get(doc, key, default=None):
 
 
 def _sheet_set(doc, key, value):
-    node = doc["mTextParam"]["mStyleSheet"].get(key)
+    """Write one style-sheet field. True if it landed, False if there is no such
+    field to write -- which is the signal restyle's honesty rule keys on.
+
+    ⚠️ SYMMETRICAL WITH _sheet_get, and that is a fix. The reader deliberately
+    handles a value stored BARE as well as wrapped; the writer handled only the
+    wrapped form and returned False for the other. On its own that was a quiet
+    no-op. Once restyle started REFUSING a write that lands nowhere, it became a
+    hard failure: a template storing any character-style key bare would kill the
+    whole job, per caption, after transcription and after the .srt -- for a field
+    read_style happily reports a value for. No shipped template does this; a
+    user's own .mogrt is the exposure, and an asymmetry between a getter and its
+    setter is the kind that is only ever found from the outside.
+    """
+    sheet = doc["mTextParam"]["mStyleSheet"]
+    node = sheet.get(key)
     if isinstance(node, dict) and node.get("mParamValues"):
         node["mParamValues"][0][1] = value
+        return True
+    if key in sheet:
+        sheet[key] = value
         return True
     return False
 
@@ -587,6 +604,11 @@ def read_style(mogrt_path):
             # copies is visible rather than inferred.
             "effective_stroke_on": _style_get(doc, "mStrokeVisible"),
             "effective_stroke_width": _style_get(doc, "mStrokeWidth"),
+            # The colour the GUARD decides on, so the reader can show the
+            # divergence it acts on. Without it the checker had to reach past
+            # read_style into _run_params and hand-read mStrokeRed/Green/Blue.
+            "effective_stroke_color": _style_get(doc, "mStrokeColor"),
+            "effective_fill": _style_get(doc, "mFillColor"),
             "run_params": len(_run_params(doc)),
             # (mWidth, mHeight) of the PARAGRAPH box, in this template's own comp
             # pixels. Text wider than mWidth wraps; lines past mHeight are not
@@ -786,7 +808,8 @@ def restyle(src_mogrt, out_mogrt, duration=None, fps=29.97002997, text=None,
     # WHICH param moved rather than merely that something did.
     report = {"blobs": 0, "position": None, "scale": None, "framesize": 0,
               "text": 0, "duration": [], "inner_position": None,
-              "stroke": None, "stroke_width": None, "byte_identical": False}
+              "stroke": None, "stroke_width": None, "stroke_color": None,
+              "byte_identical": False}
 
     # ⛔ MEASURED 2026-09-14, landscape matrix v7: writing mFontName WITHOUT also
     # writing mFontSize renders an INVISIBLE caption. Cell 6 (font + 116 px) drew
@@ -903,7 +926,8 @@ def restyle(src_mogrt, out_mogrt, duration=None, fps=29.97002997, text=None,
                     # read back through the same accessor the renderer's copy
                     # would be read through. See report["stroke"] below.
                     applied.append((_style_get(doc, "mStrokeVisible"),
-                                    _style_get(doc, "mStrokeWidth")))
+                                    _style_get(doc, "mStrokeWidth"),
+                                    _style_get(doc, "mStrokeColor")))
 
                 xml, seen, report["blobs"] = _map_source_text(xml, mutate)
                 if not seen:
@@ -918,14 +942,27 @@ def restyle(src_mogrt, out_mogrt, duration=None, fps=29.97002997, text=None,
                 # vanish the same way and nothing checked. Refusing here covers
                 # all of them at once, which is the point of driving the writes
                 # off one list instead of six hand-written branches.
-                missing = sorted(key for key, n in landed.items() if not n)
+                # ⚠️ `n < seen`, NOT `not n`. Three shipped templates carry TWO
+                # style sheets, and the first version of this rule only refused a
+                # field that landed on NONE of them. A field present on one sheet
+                # and absent on the other counted as landed, so half a caption
+                # got a 16 px outline and half got none -- reported as success.
+                # MEASURED on a Classic Broadcast fixture, not reasoned about.
+                #
+                # 🔑 The rule is "every sheet the template has", because the
+                # sheets are all one caption. A partial restyle is not a smaller
+                # success, it is a caption styled two different ways.
+                missing = sorted(key for key, n in landed.items() if n < seen)
                 if missing:
                     raise StyleError(
-                        "%s has no %s in its style sheet, so that write landed "
-                        "nowhere and the caption would render unchanged"
-                        % (src_mogrt, ", ".join(missing)))
+                        "%s: %s reached only %d of this template's %d style "
+                        "sheet(s), so the caption would render styled two "
+                        "different ways"
+                        % (src_mogrt, ", ".join(missing),
+                           min(landed[k] for k in missing), seen))
                 if touched_stroke and applied:
-                    report["stroke"], report["stroke_width"] = applied[0]
+                    (report["stroke"], report["stroke_width"],
+                     report["stroke_color"]) = applied[0]
 
             if position is not None:
                 xml, report["position"] = patch_transform(

@@ -240,7 +240,7 @@ def run(templates, tmp):
         list_fonts.families = lambda: {}
         err = None
         try:
-            style_matrix.build(bold, os.path.join(tmp, "mx"), 1080, 1920, 29.97)
+            style_matrix.build(bold, os.path.join(tmp, "mx"), 1920, 29.97)
         except RuntimeError as exc:
             err = exc
         check("the matrix refuses to build rather than emit a hollow FONT cell",
@@ -401,12 +401,15 @@ def run(templates, tmp):
     # ⛔ `except StyleError` alone counts an unrelated failure as the guard
     # firing. In a file whose premise is that harnesses lie, "something raised"
     # is not the same claim as "THIS guard refused it".
-    def refusal(**kwargs):
+    def refusal_on(src, **kwargs):
         try:
-            sm.restyle(bold, os.path.join(tmp, "refuse.mogrt"), **kwargs)
+            sm.restyle(src, os.path.join(tmp, "refuse.mogrt"), **kwargs)
         except sm.StyleError as exc:
             return str(exc)
         return ""
+
+    def refusal(**kwargs):
+        return refusal_on(bold, **kwargs)
 
     msg = refusal(stroke=True)
     check("outline without a width is REFUSED (1 px is a hairline)",
@@ -427,49 +430,120 @@ def run(templates, tmp):
     check("an outline matching the fill is REFUSED, on every template, BY NAME",
           same_colour == len(templates), "%d/%d" % (same_colour, len(templates)))
 
+    # ⛔ THIS PAIR USED TO BE UNFALSIFIABLE. It ran `font_size=120` on a stock
+    # template -- and every shipped template has mStrokeVisible FALSE, so the
+    # guard's third term was already false and the `touched_stroke` gate it
+    # claims to test did nothing. Delete `touched_stroke and` from the guard and
+    # this check stayed green, while every size-only run on a user's template
+    # that already carries a white-on-white stroke would raise mid-job.
+    # 🔑 The gate only means anything on a template whose stroke is ON and
+    # matches its fill -- so build one. That is exactly what
+    # `allow_invisible_stroke` is for.
+    already_bad = os.path.join(tmp, "already_invisible.mogrt")
+    sm.restyle(bold, already_bad, stroke=True, stroke_width=16,
+               allow_invisible_stroke=True)
+    st = sm.read_style(already_bad)["sheets"][0]
+    check("the fixture really ships an outline the colour of its own fill",
+          st["stroke_on"] is True and st["stroke_color"] == st["fill"],
+          "on=%r 0x%06X vs 0x%06X" % (st["stroke_on"], st["stroke_color"] or 0,
+                                      st["fill"] or 0))
     err = None
     try:
-        sm.restyle(bold, os.path.join(tmp, "s3.mogrt"), font_size=120)
+        sm.restyle(already_bad, os.path.join(tmp, "s3.mogrt"), font_size=120)
     except Exception as exc:              # noqa: BLE001
         err = exc
-    check("...but an unrelated write does NOT trip that guard", err is None,
-          repr(err))
+    check("a size-only write on THAT template does not trip the colour guard",
+          err is None, repr(err))
+    # ...and the same template DOES trip it the moment the stroke is touched,
+    # which is what makes the line above a gate rather than a disabled guard.
+    check("...but touching the outline on it DOES trip the guard",
+          "same colour as the text fill" in refusal_on(already_bad, stroke=True,
+                                                       stroke_width=20),
+          repr(refusal_on(already_bad, stroke=True, stroke_width=20)[:60]))
 
     # ---- the honesty rule, and it has to be calibrated ---------------------
-    # A requested field that lands NOWHERE must raise. Proved by handing restyle
-    # a template whose sheet genuinely lacks the key, built here by deleting it
-    # -- because a rule that has never seen the failure it names has not been
-    # shown to catch it (01_traps.md SS10).
-    stripped = os.path.join(tmp, "no_stroke_field.mogrt")
-    outer = sm._read_zip(bold)
-    newouter = []
-    for name, payload in outer:
-        if name == sm.PRGRAPHIC:
-            inner = sm._read_zip(payload)
-            iname, iraw = inner[0]
+    # A requested field that does not land on EVERY style sheet must raise.
+    # Proved by handing restyle templates whose sheets genuinely lack the key,
+    # built here by deleting it -- because a rule that has never seen the failure
+    # it names has not been shown to catch it (01_traps.md SS10).
+    def strip_width(src, out, only_sheet=None):
+        """Copy `src` with mStrokeWidth removed -- from every sheet, or from just
+        the one at `only_sheet` (0-based)."""
+        seen = [0]
 
-            def drop(doc):
+        def drop(doc):
+            seen[0] += 1
+            if only_sheet is None or seen[0] == only_sheet + 1:
                 doc["mTextParam"]["mStyleSheet"].pop("mStrokeWidth", None)
 
-            xml2, _seen, _ch = sm._map_source_text(sm._gunzip(iraw), drop)
-            payload = sm._write_zip([(iname, sm._gzip(xml2, iraw))] + inner[1:],
-                                    template=payload)
-        newouter.append((name, payload))
-    with open(stripped, "wb") as fh:
-        fh.write(sm._write_zip(newouter, template=bold))
+        newouter = []
+        for name, payload in sm._read_zip(src):
+            if name == sm.PRGRAPHIC:
+                inner = sm._read_zip(payload)
+                iname, iraw = inner[0]
+                xml2, _s, _c = sm._map_source_text(sm._gunzip(iraw), drop)
+                payload = sm._write_zip([(iname, sm._gzip(xml2, iraw))]
+                                        + inner[1:], template=payload)
+            newouter.append((name, payload))
+        with open(out, "wb") as fh:
+            fh.write(sm._write_zip(newouter, template=src))
+        return out
 
+    def refuses_outline(path):
+        try:
+            sm.restyle(path, os.path.join(tmp, "honest.mogrt"), stroke=True,
+                       stroke_width=16, stroke_color=0x000000)
+        except sm.StyleError as exc:
+            return str(exc)
+        return ""
+
+    stripped = strip_width(bold, os.path.join(tmp, "no_stroke_field.mogrt"))
     check("the stripped fixture really has no mStrokeWidth",
           sm.read_style(stripped)["sheets"][0]["stroke_width"] is None,
           repr(sm.read_style(stripped)["sheets"][0]["stroke_width"]))
-    landed = None
-    try:
-        sm.restyle(stripped, os.path.join(tmp, "s5.mogrt"), stroke=True,
-                   stroke_width=16, stroke_color=0x000000)
-    except sm.StyleError as exc:
-        landed = str(exc)
+    msg = refuses_outline(stripped)
     check("a write that lands NOWHERE raises instead of reporting success",
-          landed is not None and "mStrokeWidth" in (landed or ""),
-          repr((landed or "")[:90]))
+          "mStrokeWidth" in msg, repr(msg[:90]))
+
+    # ⚠️ AND THE PARTIAL CASE, which is the one that actually got through.
+    # Three shipped templates carry TWO style sheets. The rule was first written
+    # as "landed on none", so a field present on one sheet and absent on the
+    # other counted as landed: half the caption got a 16 px outline, half got
+    # none, and restyle reported success. A calibration that only ever tests the
+    # all-or-nothing case cannot see that -- which is why this one exists.
+    multi = [t for t in templates if len(sm.read_style(t)["sheets"]) > 1]
+    check("templates with more than one style sheet exist to test against",
+          len(multi) >= 1, "%d of %d: %s" % (len(multi), len(templates),
+                                             ", ".join(os.path.basename(t)
+                                                       for t in multi)))
+    if multi:
+        half = strip_width(multi[0], os.path.join(tmp, "half.mogrt"),
+                           only_sheet=1)
+        sheets = sm.read_style(half)["sheets"]
+        check("the half-stripped fixture has the field on one sheet, not the other",
+              sheets[0]["stroke_width"] is not None
+              and sheets[1]["stroke_width"] is None,
+              repr([s["stroke_width"] for s in sheets]))
+        msg = refuses_outline(half)
+        # Asserted on the FIELD NAME, not on "style sheet" -- that phrase also
+        # appears in the unrelated "has no text style sheet" error raised 21
+        # lines away in the same function, so it could score the wrong refusal
+        # as this one. Every other refusal here names its own message; this was
+        # the one that did not.
+        check("a write that lands on SOME sheets but not all is REFUSED",
+              "mStrokeWidth" in msg and "style sheet" in msg,
+              repr(msg[-70:]) if msg else "NOT REFUSED")
+        # And the other direction: an intact multi-sheet template must still work.
+        err = None
+        try:
+            sm.restyle(multi[0], os.path.join(tmp, "whole.mogrt"), stroke=True,
+                       stroke_width=16, stroke_color=0x000000)
+        except Exception as exc:          # noqa: BLE001
+            err = exc
+        both = sm.read_style(os.path.join(tmp, "whole.mogrt"))["sheets"] if not err else []
+        check("...while an INTACT multi-sheet template restyles every sheet",
+              err is None and all(s["stroke_width"] == 16 for s in both),
+              repr(err) if err else repr([s["stroke_width"] for s in both]))
 
     # ---- the outline colour, which used to be a hardcoded dead end ---------
     check("outline_color picks black for white text",
@@ -491,7 +565,7 @@ def run(templates, tmp):
     mx = os.path.join(tmp, "mx_stroke")
     err = None
     try:
-        _man, notes, _f = style_matrix.build(bold, mx, 1080, 1920, 29.97,
+        _man, notes, _f = style_matrix.build(bold, mx, 1920, 29.97,
                                              "Arial", cell_set="stroke")
     except Exception as exc:              # noqa: BLE001
         notes, err = [], exc
@@ -545,10 +619,26 @@ def run(templates, tmp):
                             sm.stroke_px(10, 0.1)))
     # The two defaults that silently disagreed: argparse said 8.0 while
     # resolve_style said 0.0, which floors to the 1 px hairline restyle refuses.
-    check("the outline default is ONE number, shared by argparse and the code",
-          run_job.DEFAULT_STROKE_PCT
-          == run_job.resolve_style.__defaults__[-1], "%r vs %r"
-          % (run_job.DEFAULT_STROKE_PCT, run_job.resolve_style.__defaults__[-1]))
+    #
+    # ⛔ THIS ASSERTION USED TO BE A TAUTOLOGY. It compared DEFAULT_STROKE_PCT to
+    # `resolve_style.__defaults__[-1]`, and the signature IS `=DEFAULT_STROKE_PCT`
+    # -- the same object compared to itself, under a comment about argparse that
+    # it never touched. Setting argparse back to `default=0.0` left it green.
+    #
+    # 🔑 The property is not "the two numbers are equal", it is "there is only ONE
+    # number". So assert that every parser SPELLS THE CONSTANT'S NAME rather than
+    # a literal. A literal is the drift; equal literals are drift waiting to
+    # happen. Read from source, the same way `required=True` is read next door in
+    # check_panel_args.
+    spelled = {}
+    for script in ("run_job.py", "preview_clip.py"):
+        src = open(os.path.join(TOOLS_DIR, script), encoding="utf-8").read()
+        m = re.search(r'add_argument\(\s*"--stroke-pct".*?default=\s*([\w.]+)',
+                      src, re.S)
+        spelled[script] = m.group(1) if m else "NOT FOUND"
+    check("no parser hardcodes the outline default; both name the constant",
+          all(v.endswith("DEFAULT_STROKE_PCT") for v in spelled.values()),
+          repr(spelled))
 
     section("10. every shipped template survives a full restyle")
     # ⛔ The outline is in this sweep, and it was not before. Section 9 proves the

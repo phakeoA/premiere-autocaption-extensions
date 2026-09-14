@@ -61,23 +61,34 @@ _SUBPROCESS_CALL = re.compile(r"subprocess\.(Popen|run|call|check_output|check_c
 _PAIRS = {"(": ")", "[": "]", "{": "}"}
 
 
-def _balanced(src, start):
+def _balanced(src, start, code=None):
     """The source from the bracket at `start` to the one that closes it.
 
     Bounded to that one construct on purpose. Searching for `creationflags` by
     line, or anywhere after a call, passes a call whose NEIGHBOUR sets the flag
     -- the same mistake style_mogrt.find_param() documents for unbounded element
     matching (01_traps.md SS10).
+
+    ⛔ `code` is `src` with strings and comments BLANKED, offsets preserved --
+    check_jsx.strip_noise(). Brackets are counted there and the slice is taken
+    from `src`, so a bracket inside a string literal cannot close the construct.
+    Without it, one `']'` in the CONTROLS table makes every style flag vanish
+    from the checked set and the file reports "ok" over a set it never saw.
+    MEASURED on a fixture, not imagined.
+
+    `code` is optional because this also scans PYTHON source (unhidden_spawns),
+    where the JS stripper is the wrong tool; that path keeps the naive scan.
     """
-    opener = src[start]
+    scan = code if code is not None else src
+    opener = scan[start]
     closer = _PAIRS.get(opener)
     if closer is None:
         return src[start:]
     depth, i = 0, start
-    while i < len(src):
-        if src[i] == opener:
+    while i < len(scan):
+        if scan[i] == opener:
             depth += 1
-        elif src[i] == closer:
+        elif scan[i] == closer:
             depth -= 1
             if depth == 0:
                 return src[start:i + 1]
@@ -85,16 +96,16 @@ def _balanced(src, start):
     return src[start:]
 
 
-def _call_text(src, open_paren):
+def _call_text(src, open_paren, code=None):
     """The source of one call, from its '(' to the matching ')'."""
-    return _balanced(src, open_paren)
+    return _balanced(src, open_paren, code)
 
 
 _PUSH = re.compile(r"\.push\s*\(")
 _CONSUMED = re.compile(r"\b(?:runJob|python)\s*\(\s*args\b")
 
 
-def _pushed_flags(src):
+def _pushed_flags(src, code):
     """Every flag inside every `.push(...)` call in `src`.
 
     Scans the whole balanced call, not just the first argument: one push commonly
@@ -104,17 +115,18 @@ def _pushed_flags(src):
     rather than growing a second paren scanner.
     """
     out = set()
-    for m in _PUSH.finditer(src):
-        out |= set(_FLAG.findall(_call_text(src, m.end() - 1)))
+    for m in _PUSH.finditer(code):
+        out |= set(_FLAG.findall(_call_text(src, m.end() - 1, code)))
     return out
 
 
 _INLINE = re.compile(r"^\s*\)")
 _CONCAT = re.compile(r"\.concat\s*\(\s*([A-Za-z_$][\w$]*)\s*\(\s*\)\s*\)")
+_ANY_CONCAT = re.compile(r"\.concat\s*\(")
 _TOP_TABLE = re.compile(r"^var\s+([A-Za-z_$][\w$]*)\s*=\s*[\[{]", re.M)
 
 
-def _table_flags(js, body):
+def _table_flags(js, code, body_code):
     """Flags declared in a module-level table the helper reads.
 
     ⛔ Needed the day the panel's controls became DATA. `styleArgs()` used to
@@ -129,13 +141,17 @@ def _table_flags(js, body):
     and a scanner that guesses is the thing this file exists to replace.
     """
     out = set()
-    for m in _TOP_TABLE.finditer(js):
-        if re.search(r"\b%s\b" % re.escape(m.group(1)), body):
-            out |= set(_FLAG.findall(_balanced(js, m.end() - 1)))
+    for m in _TOP_TABLE.finditer(code):
+        # ⚠️ The association is made on the STRIPPED body. Searching the raw one
+        # pulls in a table whose name appears only in a COMMENT, and the flags it
+        # declares then get attributed to a command line that never sends them --
+        # a false FAIL, which blocks the gate just as effectively as a miss.
+        if re.search(r"\b%s\b" % re.escape(m.group(1)), body_code):
+            out |= set(_FLAG.findall(_balanced(js, m.end() - 1, code)))
     return out
 
 
-def _concat_flags(js, window, seen=None):
+def _concat_flags(js, code, window, window_code, seen=None):
     """Flags contributed by helpers spliced in with `.concat(helper())`.
 
     ⛔ THIS WAS A HOLE, and it was the same hole this whole file exists to close.
@@ -152,19 +168,33 @@ def _concat_flags(js, window, seen=None):
     """
     seen = set() if seen is None else seen
     flags, problems = set(), []
-    for name in _CONCAT.findall(window):
+    # ⚠️ Count the .concat( calls FIRST, so one the regex cannot parse is
+    # reported rather than passed over. `_CONCAT` requires exactly
+    # `.concat(name())`; `.concat(styleArgs(), extra())` matches neither it nor
+    # `_INLINE`, and used to yield no flags AND no problem -- silence over a
+    # command line the scanner could not read, which is this file's one
+    # unforgivable outcome.
+    parsed = _CONCAT.findall(window_code)
+    total = len(_ANY_CONCAT.findall(window_code))
+    if total > len(parsed):
+        problems.append("main.js splices %d .concat(...) call(s) this scanner "
+                        "cannot parse into a command line -- it only reads "
+                        ".concat(helper()), so those flags are unchecked"
+                        % (total - len(parsed)))
+    for name in parsed:
         if name in seen:
             continue
         seen.add(name)
         body = _function_body(js, name)
-        if body is None:
+        body_code = _function_body(code, name)
+        if body is None or body_code is None:
             problems.append("main.js splices .concat(%s()) into a command line "
                             "but no such function is defined -- its flags are "
                             "unchecked" % name)
             continue
-        flags |= (_pushed_flags(body) | set(_FLAG.findall(body))
-                  | _table_flags(js, body))
-        sub, subproblems = _concat_flags(js, body, seen)
+        flags |= (_pushed_flags(body, body_code) | set(_FLAG.findall(body))
+                  | _table_flags(js, code, body_code))
+        sub, subproblems = _concat_flags(js, code, body, body_code, seen)
         flags |= sub
         problems += subproblems
     return flags, problems
@@ -200,19 +230,23 @@ def spawns(js):
 
     Yields (script, flags, how, problems).
     """
+    # Strings and comments blanked, byte offsets preserved, so every bracket
+    # scan and every structural regex below reads CODE while every flag is still
+    # extracted from the raw text at the same offset.
+    code = check_jsx.strip_noise(js)
     for m in _SPAWN.finditer(js):
         flags = set(_FLAG.findall(m.group(2)))
-        tail = js[m.end():]
-        if _INLINE.match(tail):
+        tail, tail_code = js[m.end():], code[m.end():]
+        if _INLINE.match(tail_code):
             yield m.group(1), flags, "inline", []
             continue
-        use = _CONSUMED.search(tail)
+        use = _CONSUMED.search(tail_code)
         if not use:
             yield m.group(1), flags, "unresolved", []
             continue
-        window = tail[:use.start()]
-        spliced, problems = _concat_flags(js, window)
-        yield (m.group(1), flags | _pushed_flags(window) | spliced,
+        window, window_code = tail[:use.start()], tail_code[:use.start()]
+        spliced, problems = _concat_flags(js, code, window, window_code)
+        yield (m.group(1), flags | _pushed_flags(window, window_code) | spliced,
                "window", problems)
 
 
@@ -312,6 +346,66 @@ _JS_ID = re.compile(r"\$\(\s*'([A-Za-z][A-Za-z0-9_-]*)'\s*\)")
 _ID_NOT_READ_BY_JS = {"form"}
 
 
+# ---------------------------------------------------------------------------
+# rule 5: the CONTROLS table and the markup describe the SAME control
+#
+# Each style control is three elements (range, number, revert) declared in
+# index.html, plus one row in main.js's CONTROLS table holding its default. Four
+# places to state the same facts, and nothing compared them:
+#
+#   - a `def` that does not match the markup's `value` means the panel opens with
+#     its revert button greyed out beside a value that is NOT the default, so the
+#     one control that can restore it is the one control that looks inert;
+#   - a number field whose min/max differ from its slider's is worse, because
+#     applyTyped() clamps against the SLIDER. The typed value would be accepted
+#     and clamped correctly while the field itself reports a validation error, or
+#     silently refuses a value the slider would have taken.
+#
+# Neither shows up in a screenshot and neither throws.
+# ---------------------------------------------------------------------------
+
+_CONTROL_ROW = re.compile(
+    r"\{\s*id:\s*'([^']+)'\s*,\s*num:\s*'([^']+)'\s*,\s*reset:\s*'([^']+)'"
+    r".*?def:\s*(-?[\d.]+)", re.S)
+_INPUT = re.compile(r"<input\b[^>]*\bid=\"([A-Za-z][\w-]*)\"[^>]*>")
+_ATTR = re.compile(r'\b(min|max|step|value|type)="([^"]*)"')
+
+
+def control_problems(js, html):
+    """Every CONTROLS row must agree with the three elements it names."""
+    inputs = {}
+    for m in _INPUT.finditer(html):
+        inputs[m.group(1)] = dict(_ATTR.findall(m.group(0)))
+    rows = _CONTROL_ROW.findall(js)
+    out = []
+    if not rows:
+        return ["no CONTROLS rows found in main.js -- has the table's shape "
+                "changed? This check is now measuring nothing"]
+    for slider_id, num_id, reset_id, default in rows:
+        rng, num = inputs.get(slider_id), inputs.get(num_id)
+        if rng is None or num is None:
+            out.append("CONTROLS names %s/%s but index.html has no such input(s)"
+                       % (slider_id, num_id))
+            continue
+        for attr in ("min", "max", "step"):
+            if rng.get(attr) != num.get(attr):
+                out.append("%s and %s disagree on %s (%r vs %r) -- applyTyped "
+                           "clamps against the SLIDER, so the field would reject "
+                           "or mis-report values the slider accepts"
+                           % (slider_id, num_id, attr, rng.get(attr),
+                              num.get(attr)))
+        for el_id, el in ((slider_id, rng), (num_id, num)):
+            if float(el.get("value", "nan")) != float(default):
+                out.append("%s starts at value=%r but CONTROLS says its default "
+                           "is %s -- the panel would open with its revert button "
+                           "greyed out on a non-default value"
+                           % (el_id, el.get("value"), default))
+        if reset_id not in set(_HTML_ID.findall(html)):
+            out.append("CONTROLS names reset button %s, which index.html does "
+                       "not declare" % reset_id)
+    return out
+
+
 def id_problems(js, html):
     """⚠️ Runs on RAW main.js, never on check_jsx.strip_noise() output. That
     stripper blanks string literals, so `$('go')` becomes `$(    )` and the scan
@@ -326,9 +420,11 @@ def id_problems(js, html):
                    "$() returns null" % name)
 
     # Direction 2 asks a WIDER question, deliberately. Not every id is reached
-    # through a literal: the slider readouts are looked up from a table,
-    # `$(pairs[i][1])`, so scanning only for `$('x')` reported two live controls
-    # as dead. The real question is whether main.js mentions the id at all.
+    # through a literal: the style controls are looked up from the CONTROLS
+    # table as `$(c.id)` / `$(c.num)` / `$(c.reset)`, so scanning only for
+    # `$('x')` reported live controls as dead. The real question is whether
+    # main.js mentions the id at all -- which is why every id is spelled out in
+    # that table rather than derived from `c.id + 'Num'`.
     mentioned = set(re.findall(r"['\"]([A-Za-z][A-Za-z0-9_-]*)['\"]", js))
     for name in sorted(declared - _ID_NOT_READ_BY_JS):
         if name not in mentioned:
@@ -424,6 +520,52 @@ def calibrate():
     if not {"--size-pct", "--stroke"} <= got:
         problems.append("scanner MISSED the flags a .concat(helper()) splices in "
                         "-- rule 1 is blind to every style flag: %s" % sorted(got))
+    # ⛔ THE SCANNER'S OWN SOUNDNESS, on the three inputs that broke it.
+    # Each was measured on a fixture, not imagined, and each failed SILENTLY --
+    # which for this file is the only unacceptable outcome.
+    def probe(js):
+        got, probs = set(), []
+        for _s, f, _h, p in spawns(js):
+            got |= f
+            probs += p
+        return got, probs
+
+    _HOSTILE = """
+var CONTROLS = [
+  { id: 'size', label: '%s', flag: '--size-pct' }
+];
+function styleArgsFake() {
+  var args = [];
+  /* OTHER is mentioned here and nowhere else. */
+  for (var i = 0; i < CONTROLS.length; i++) args.push(CONTROLS[i].flag, 'v');
+  return args;
+}
+function go() {
+  var args = [ EXT + '/tools/run_job.py', '--media', p ].concat(%s);
+  return runJob(args, noop);
+}
+"""
+    _DECOY = "var OTHER = ['--never-sent'];\n"
+
+    # A ']' inside a string used to close the table early, blanking EVERY style
+    # flag from the checked set while the file still printed "ok".
+    got, _p = probe(_HOSTILE % ("]", "styleArgsFake()"))
+    if "--size-pct" not in got:
+        problems.append("a ']' inside a string literal blanks the flag set -- "
+                        "the bracket scan is reading strings as code")
+    # A table named only in a COMMENT used to be attributed to the command line,
+    # which is a false FAIL and blocks the gate just as hard as a miss.
+    got, _p = probe(_DECOY + _HOSTILE % ("x", "styleArgsFake()"))
+    if "--never-sent" in got:
+        problems.append("a table mentioned only in a comment is being credited "
+                        "to a command line that never sends its flags")
+    # A .concat() shape the regex cannot read used to yield no flags AND no
+    # problem -- silence over a command line the scanner could not parse.
+    _got, probs = probe(_HOSTILE % ("x", "styleArgsFake(), extra()"))
+    if not any("cannot parse" in p for p in probs):
+        problems.append("an unparsable .concat(...) is passed over in silence "
+                        "instead of being reported")
+
     broken = _KNOWN_JS.replace("function styleArgsFake", "function somethingElse")
     if not any(p for _s, _f, _h, p in spawns(broken)):
         problems.append("scanner stayed SILENT about a .concat() whose helper "
@@ -540,6 +682,15 @@ def main():
     if not ids:
         print("ok    %d element id(s) declared and read agree"
               % len(set(_JS_ID.findall(js))))
+
+    # --- rule 5: the CONTROLS table vs the markup ---------------------------
+    controls = control_problems(js, html)
+    for why in controls:
+        print("FAIL  %s" % why)
+    problems += len(controls)
+    if not controls:
+        print("ok    %d style control(s): slider, field and default agree"
+              % len(_CONTROL_ROW.findall(js)))
 
     modules = runtime_modules([s for s, _f, _h, _p in spawns(js)])
     for name in modules:

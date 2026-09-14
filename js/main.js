@@ -158,7 +158,10 @@ function setBusy(state) {
    all, so the template's own Position param is never rewritten. That is the
    project's standing rule -- every field we do not write is one the template
    keeps, and the template has been right every time it was actually looked at.
-   The readout says "stock" rather than "0.500" so the difference is visible. */
+   ⚠️ That difference used to be shown as the WORD "stock" in a read-only
+   readout. The readout is a typeable field now, so it shows the number and says
+   the same thing by going dim and italic with its revert button greyed out.
+   Same meaning, different carrier -- see the note in index.html. */
 /* ⛔ THE STYLE CONTROLS ARE DATA, NOT FIVE PARALLEL LISTS.
    Each of them needs the same six things: a default, a readout, a test for "is
    it at its default", a flag to send, a reset, and a debounced re-bake. Those
@@ -246,17 +249,26 @@ function renderControls() {
   }
 }
 
-/* Accept a typed number, clamped to the slider's own range. `parseFloat` of an
-   empty or half-typed field is NaN, which would otherwise propagate into the
-   command line as the string "NaN" and make argparse reject the whole run. */
+/* Commit a typed number onto the slider, clamped to the slider's own range.
+   ⚠️ Called ONLY from `change` and `blur` -- the events that mean the edit is
+   over. See the wiring at the bottom for the two bugs that came from calling it
+   on `input` instead.
+   `parseFloat` of an empty or half-typed field is NaN; returning early leaves
+   the control on its previous value, which is what makes an abandoned edit a
+   no-op rather than a silent change. */
 function applyTyped(c) {
-  var el = $(c.num);
-  var v = parseFloat(el.value);
+  var v = parseFloat($(c.num).value);
   if (isNaN(v)) return;
   var lo = parseFloat($(c.id).min), hi = parseFloat($(c.id).max);
   $(c.id).value = Math.max(lo, Math.min(hi, v));
-  renderControls();
   schedulePreview();
+}
+
+/* Put the control's REAL value back in its field, whether or not it is focused,
+   and re-derive the row. Called only from the events that mean "finished". */
+function showTypedValue(c) {
+  $(c.num).value = controlValue(c).toFixed(c.dp);
+  renderControls();
 }
 
 function resetControl(c) {
@@ -532,7 +544,6 @@ function generate() {
       '--case', $('case').value,
       '--fps', String(ctx.fps),
       '--template', $('template').value,
-      '--width', String(ctx.width),
       '--height', String(ctx.height)
     ].concat(styleArgs());
     if (font) args.push('--font', font);
@@ -590,8 +601,12 @@ $('go').onclick = generate;
 $('recheck').onclick = loadContext;
 /* Places a strip of captions, each adding exactly ONE variable, and reuses
    acPlace() to do it -- the matrix is just a manifest, so it needs no host code
-   of its own. Cell 7 MUST be invisible; if it is not, position writes are inert
-   and every other reading is void. */
+   of its own.
+   ⚠️ EACH CELL SET CALIBRATES DIFFERENTLY, so the expectation is printed at the
+   end of the run rather than stated here: in the `ladder` set cell 7 must be
+   INVISIBLE, while in the `stroke` set cell 7 must be visibly HEAVIER than
+   cell 0 and cell 8 is the invisible one. An absolute written here is how the
+   backwards instruction got into the strip in the first place. */
 $('bisect').onclick = function () {
   if (busy) return;
   // ctx is read below to size the matrix; without it the args array throws
@@ -613,7 +628,6 @@ $('bisect').onclick = function () {
     EXT + '/tools/style_matrix.py',
     '--template', $('template').value,
     '--workdir', workdir,
-    '--width', String(ctx.width),
     '--height', String(ctx.height),
     '--fps', String(ctx.fps),
     '--cells', cellSet
@@ -663,20 +677,38 @@ $('reset').onclick = function () { if (!busy) resetSliders(); };
 for (var s = 0; s < CONTROLS.length; s++) {
   (function (c) {
     $(c.id).oninput = function () { renderControls(); schedulePreview(); };
-    $(c.num).oninput = function () { applyTyped(c); };
-    /* `change` as well: a typed value the browser clamps on blur, or one
-       committed with Enter, arrives here and not through `input`. */
-    $(c.num).onchange = function () { applyTyped(c); renderControls(); };
-    /* ⚠️ And `blur` REWRITES the field unconditionally. renderControls refuses
-       to touch a focused field -- otherwise a typed "10." is rewritten under the
-       caret and can never become "10.7" -- so a field left empty or half-typed
-       keeps showing that text after the user clicks away: the control still
-       holds its real value and still sends it, while the panel displays
-       nothing. Restoring on the way out is what closes that gap. */
-    $(c.num).onblur = function () {
-      $(c.num).value = controlValue(c).toFixed(c.dp);
-      renderControls();
-    };
+    /* ⛔ THE NUMBER FIELD HAS NO `input` HANDLER, AND THAT IS THE FIX FOR TWO
+       BUGS, NOT AN OMISSION.
+       It used to call applyTyped on every keystroke, which wrote the clamped
+       value straight onto the slider -- the control styleArgs actually reads.
+       So an edit in progress was already the setting:
+
+         - Backspacing "10.7" to retype it goes 10.7 -> 10 -> 1, and "1" clamps
+           to the minimum. Change your mind, click away, and Size is silently 4 %.
+           Generate then bakes 4 %.
+         - Worse with a preview live: the 300 ms debounce fires MID-WORD, and
+           setBusy(true) disables the field you are typing into. Chrome fires NO
+           blur when focus leaves a disabled element, so the rest of your
+           keystrokes go nowhere and a full bake lands on the timeline at the
+           half-typed value.
+
+       Typing is not a drag. It has an end, and `change`/`blur` are where it is.
+       Nothing is committed until then, so an abandoned edit abandons cleanly. */
+    /* ⚠️ `change` and `blur` both REWRITE the field, where `input` must not.
+       renderControls refuses to touch a focused field -- otherwise a typed "10."
+       is rewritten under the caret and can never become "10.7" -- but both of
+       these events mean the user has FINISHED, so rewriting is right and not
+       rewriting is a bug.
+
+       MEASURED, not assumed: a range input snaps a typed value to its `step`
+       grid, so typing 10.75 leaves the slider on 10.8 and the command line
+       sending 10.8 while the field still reads 10.75. Blur alone did not close
+       that -- pressing Enter fires `change` and keeps focus, so the field sat
+       showing a number nothing was using for as long as the caret stayed there.
+       Clamping does the same on its own: -5 displays as -5 beside a slider
+       pinned at 4. */
+    $(c.num).onchange = function () { applyTyped(c); showTypedValue(c); };
+    $(c.num).onblur = function () { showTypedValue(c); };
     $(c.reset).onclick = function () { if (!busy) resetControl(c); };
   })(CONTROLS[s]);
 }

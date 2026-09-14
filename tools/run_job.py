@@ -165,7 +165,15 @@ def resolve_style(template, height, font_name, size_pct,
         # Derived from the template's own fill, never hardcoded: an outline the
         # same colour as the text is not an outline, and the panel has no colour
         # control to offer as an escape. See style_mogrt.outline_color.
-        style["stroke_color"] = style_mogrt.outline_color(sheet.get("fill"))
+        # ⚠️ `effective_fill`, not `fill`. read_style reports BOTH the sheet's
+        # copy and the one that will actually render (mDefaultRun wins where it
+        # exists, 01_traps.md SS42) -- and restyle's invisible-outline guard
+        # compares the EFFECTIVE pair. Deriving the colour from the sheet while
+        # the guard judges the effective copy means that on a template whose two
+        # copies disagree we can pick a colour equal to the rendering fill and
+        # raise the very StyleError outline_color exists to make unreachable.
+        style["stroke_color"] = style_mogrt.outline_color(
+            sheet.get("effective_fill", sheet.get("fill")))
         # Every template ships the outline painted OVER the fill, where half its
         # width eats inward and a heavy outline closes up the letterforms. A
         # caption outline reads correctly the other way round, so this is flipped
@@ -173,7 +181,10 @@ def resolve_style(template, height, font_name, size_pct,
         # ⚠️ UNVERIFIED IN PREMIERE -- the style matrix's `stroke` cell set pins
         # both orderings side by side so one scrub settles it.
         style["fill_over_stroke"] = True
-    elif sheet.get("stroke_on"):
+    elif sheet.get("effective_stroke_on", sheet.get("stroke_on")):
+        # Same reason as the colour above: "does this template draw an outline"
+        # has to be asked of the copy that RENDERS, or unticking the box declines
+        # to switch off an outline the default run has switched on.
         style["stroke"] = False
     return style, budget
 
@@ -297,6 +308,9 @@ def build(job):
     emit(stage="templates", pct=80, msg="Preparing %d captions" % len(chunks))
     items = []
     shrunk = 0
+    # The bake report of the first caption that used the run-wide style, so the
+    # outline line below describes the run rather than its last exception.
+    typical = None
     for i, c in enumerate(chunks):
         # Clamp the tail to the clip's out-point so a caption cannot outlive the
         # clip it belongs to.
@@ -325,23 +339,44 @@ def build(job):
         report = style_mogrt.restyle(job.template, out, duration=seconds,
                                      fps=fps, text=c["text"],
                                      position=position, scale=scale, **this)
+        # ⚠️ The report of a caption baked at the RUN-WIDE style, not whichever
+        # caption happened to be last. A shrunk caption carries a smaller
+        # outline by design, so reporting the last one would quietly describe
+        # the run by its one exception -- and the shrinks already get their own
+        # line below. `this is style` is identity on purpose: the shrink path
+        # builds a copy, so this is exactly "was this caption left alone".
+        if this is style and typical is None:
+            typical = report
         # The manifest is consumed by acPlace(), which places at SEQUENCE time.
         items.append({"text": c["text"], "t0": round(c["t0"] + offset, 4),
                       "mogrt": out})
 
-    # 🔑 READ BACK OUT OF THE BAKE, not out of the request. `report["stroke"]` is
-    # what the .mogrt now HOLDS, so this line cannot claim an outline the file
+    # 🔑 READ BACK OUT OF THE BAKE, not out of the request. `typical["stroke"]`
+    # is what the .mogrt now HOLDS, so this line cannot claim an outline the file
     # did not receive -- the failure mode 01_traps.md SS1 is entirely about, and
     # the one an earlier version of this very message had.
-    if report.get("stroke"):
+    if typical is None:
+        # Every caption was shrunk, so there is no run-wide bake to describe.
+        # Saying nothing is better than describing the run by an exception.
+        pass
+    elif typical.get("stroke"):
+        # ⚠️ BOTH numbers out of the report. The colour used to come from
+        # `style`, i.e. the request -- an echo sitting directly under a comment
+        # claiming this line reads the bake. The width was honest and the colour
+        # beside it was not, which is worse than neither being: the sentence
+        # reads as one measurement.
         emit(stage="templates", pct=86,
-             msg="Outline baked: %s px, #%06X" % (report["stroke_width"],
-                                                  this.get("stroke_color", 0)))
+             msg="Outline baked: %s px, #%06X" % (typical["stroke_width"],
+                                                  typical["stroke_color"] or 0))
     elif "stroke" in style:
         emit(stage="templates", pct=86,
              msg="This template draws its own outline; it was switched off")
     if shrunk:
-        emit(stage="templates", pct=85,
+        # pct 87, not 85: this line is emitted AFTER the outline line at 86, and
+        # main.js calls setProgress on every message it receives -- so a lower
+        # number here makes the bar visibly run backwards on any run that
+        # shrank a caption.
+        emit(stage="templates", pct=87,
              msg="%d caption(s) held a word too wide for the box; "
                  "those were sized down to fit" % shrunk)
 
@@ -384,7 +419,9 @@ def main():
     ap.add_argument("--x", type=float, default=None)
     ap.add_argument("--y", type=float, default=None)
     ap.add_argument("--scale", type=float, default=None)
-    ap.add_argument("--width", type=int, default=1080)
+    # Only --height. The caption size is a percent of frame HEIGHT and
+    # nothing here has ever needed the width: --width was declared,
+    # accepted and sent on every run without being read once.
     ap.add_argument("--height", type=int, default=1920)
     # Where the transcribed media sits on the timeline, when captioning one clip
     # rather than the whole sequence. A word at media time m is HEARD at

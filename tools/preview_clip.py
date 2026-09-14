@@ -26,7 +26,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import run_job                       # noqa: E402  (resolve_style, caption_budget)
+import run_job                       # noqa: E402  (resolve_style)
 import style_mogrt                   # noqa: E402
 
 # Words a caption actually has to survive: an ascender, a descender, a wide

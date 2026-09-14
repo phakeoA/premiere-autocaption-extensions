@@ -116,7 +116,14 @@ Open a sequence, open the panel, and set:
 | **Template** | One of Premiere's own 10 built-in caption templates. |
 | **Font** | Any installed font family. See [Known limitations](#known-limitations). |
 | **Size** | Caption size as a percent of frame height, so one setting reads the same at any resolution. |
-| **Vertical / Horizontal** | Fine trims around the template's own position. At `stock` the panel writes no position at all. |
+| **Outline** | Draws an outline around every caption, which is what keeps text readable over bright or busy footage. The colour is chosen for you from the template's own text colour — black on light text, white on dark. |
+| **Thickness** | Outline width as a percent of the **text** size, so it holds its proportion when you move **Size**. |
+| **Vertical / Horizontal** | Fine trims around the template's own position. |
+
+Every slider takes a typed value as well as a drag, and has a **↻** button that returns just that
+one control to its default. A control sitting at its default is shown dimmed and italic, with its
+↻ greyed out — that is the panel telling you it writes nothing at all for that setting, leaving
+the template's own value alone.
 
 **Preview at playhead** places a single caption at the playhead using the current settings and
 updates it as you move a slider. Premiere renders it, so it cannot misrepresent what **Generate**
@@ -178,7 +185,7 @@ Numbers from an RTX 3070 Ti, on a real 44.9-second clip scored against a written
 - **The position sliders are deliberately narrow.** Adobe's templates already place the caption
   correctly, and the vertical range stops at 0.62 because 0.64 renders only the top edge of the
   text and 0.66 is off frame entirely. They are a trim, not a free placement control, and at
-  `stock` the panel writes no position at all.
+  their default the panel writes no position at all.
 - **A font that cannot be measured leaves the size alone.** Caption length is chosen by measuring
   real glyph widths against the template's text box. If the chosen face cannot be read (Symbol,
   Webdings and Wingdings have no usable character map), the panel writes neither the font nor the

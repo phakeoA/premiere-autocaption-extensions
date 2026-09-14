@@ -109,8 +109,17 @@
      "this control sends NOTHING". The word is gone but the meaning is not --
      at its default the number goes dim and italic and its revert button greys
      out, and the title spells it out. Traded deliberately, not overlooked. */
+  /* ⛔ SUNKEN, and that is a contrast fix as much as a look. The generic
+     `select, button, input` rule above paints every input `--raised`, and the
+     dimmed at-default number is `--hint`: on --raised that is 4.17:1, BELOW the
+     4.5 text bar. It measured fine only because the pair list still described
+     the deleted <output>, which sat on the panel at 5.03:1 -- the checker was
+     measuring a combination that no longer existed on screen.
+     A sunken well is what Premiere's own numeric fields are, and it clears every
+     state: 11.25:1 normal, 5.92:1 dimmed, 4.83:1 disabled. */
   .slider input[type=number] {
     flex: 0 0 48px; width: 48px; padding: 2px 3px;
+    background: var(--sunken);
     text-align: right; font-variant-numeric: tabular-nums;
   }
   /* No spinners. They appear on hover, so they would eat ~14px of a 48px field
@@ -127,9 +136,11 @@
   .slider input[type=number]:disabled { color: #8a8a8a; }
   /* The revert button. A glyph, not a word: at 250 px the row has no space for
      one, and U+21BB is in every Windows UI font this panel can meet. */
+  /* --text, not --label: the glyph sits on a RAISED button face, where --label
+     measures 4.48:1 -- under the bar by a hair, and a hair is still under. */
   .slider .revert {
     flex: 0 0 auto; width: 19px; padding: 2px 0;
-    line-height: 1; text-align: center; color: var(--label);
+    line-height: 1; text-align: center; color: var(--text);
   }
   .slider .revert:disabled { color: #6a6a6a; background: var(--raised); }
   /* --hint, measured 5.03:1. #7a7a7a was tried and is 3.29:1: below the 4.5
@@ -161,9 +172,6 @@
     width: 4px; height: 8px;
     border: solid #fff; border-width: 0 2px 2px 0;
     transform: rotate(40deg);
-  }
-  .check input[type=checkbox]:focus-visible {
-    outline: 1px solid var(--accent); outline-offset: 1px;
   }
   .check input[type=checkbox]:disabled { background: var(--raised); cursor: default; }
   .check > label { color: var(--label); cursor: pointer; min-width: 0; }
@@ -264,21 +272,25 @@
     </div>
   </div>
 
-  <!-- OUTLINE. The one style field the panel writes in BOTH states: a checkbox
-       reports the state of the thing it names, so unticking it turns an outline
-       off rather than merely declining to add one (js/main.js, resolve_style).
-       ⚠️ The colour is baked BLACK and is not a control here. Every shipped
+  <!-- OUTLINE. Written in BOTH states when the template has an outline to
+       write: a checkbox reports the state of the thing it names, so unticking it
+       turns a template's own outline off rather than merely declining to add one
+       (js/main.js, resolve_style).
+       ⚠️ The colour is DERIVED from the template's own text colour -- black on
+       light text, white on dark -- and is not a control here. Every shipped
        template's stroke is already the same WHITE as its fill, so a toggle that
-       flipped visibility alone would be invisible by construction. Colour is
-       phase 2 (03_decisions.md 21), with fill.
+       flipped visibility alone would only have thickened the letters; something
+       has to be written. A hardcoded black dead-ended on dark text, so it is
+       computed instead (style_mogrt.outline_color). A picker is phase 2
+       (03_decisions.md 21), with fill.
        The width is a percent of the TEXT size, not the frame and not pixels, so
        it holds its proportion when the size slider moves. -->
   <div class="field">
     <label for="stroke">Outline</label>
     <div class="check"
-         title="Draws a black outline around every caption, which is what keeps text readable over bright or busy footage. The colour is fixed at black for now: every template Adobe ships already has a WHITE outline switched off behind the same white text, so a toggle that only flipped it on would be invisible.">
+         title="Draws an outline around every caption, which is what keeps text readable over bright or busy footage. The colour is chosen for you from the template's own text colour - black on light text, white on dark - because every template Adobe ships already has a WHITE outline switched off behind the same white text, so simply switching it on would only thicken the letters.">
       <input type="checkbox" id="stroke">
-      <label for="stroke">Add a black outline</label>
+      <label for="stroke">Add an outline</label>
     </div>
   </div>
   <div class="field">
@@ -317,9 +329,9 @@
   <button id="go">Generate captions</button>
   <div class="rowend">
     <button id="preview" title="Places one caption at the playhead on the chosen track, at the current size and position. Premiere renders it, so it cannot misrepresent what Generate will produce. Moving a slider re-places it.">Preview at playhead</button>
-    <button id="reset" title="Return size and position to the template's own values.">Reset</button>
+    <button id="reset" title="Return every style control to its default: size, the outline and its thickness, and both position trims.">Reset</button>
   </div>
-  <button id="bisect" title="Places 9 captions on the chosen track, one every 3 seconds, each adding exactly one variable. Scrub them: the first one that misbehaves names the cause. With the outline on, it places the outline strip instead - widths and both draw orders. The cell at 21s is the deliberately-broken one; the log says what it should look like.">Diagnostics: place style matrix</button>
+  <button id="bisect" title="Places 9 captions on the chosen track, one every 3 seconds, each adding exactly one variable. Scrub them: the first one that misbehaves names the cause. With the outline on, it places the outline strip instead - widths and both draw orders. Each strip has its own deliberately-broken cell, and the log says which one and what it should look like - read that line before reading the strip.">Diagnostics: place style matrix</button>
   <div id="bar"><div id="fill"></div></div>
   <div id="status"></div>
   <div class="hint" id="hint"></div>

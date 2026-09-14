@@ -36,15 +36,27 @@ It failed to reproduce the bug only because its cells used the template's
 condensed font instead of the USER's. v9 uses the real font at the real size and
 varies only the text. See cells().
 
-SS7 IS THE CALIBRATION AND IT IS NOT OPTIONAL
+CALIBRATION IS NOT OPTIONAL -- AND EACH CELL SET CALIBRATES DIFFERENTLY
 
-A harness that cannot produce a failure has not been shown to detect one. Cell 7
-is pushed far below the frame and must not be visible. It was dark beside lit
-neighbours in v2, which is what makes the rest of that run trustworthy.
+A harness that cannot produce a failure has not been shown to detect one.
+
+    ladder / features   cell 7 is pushed far below the frame and MUST BE
+                        INVISIBLE. It was dark beside lit neighbours in v2,
+                        which is what makes the rest of that run trustworthy.
+    stroke              cell 8 is the invisible one. Cell 7 is a white outline
+                        on white text and must be visibly HEAVIER than cell 0 --
+                        see cells_stroke, which explains at length why the
+                        opposite instruction shipped here once and was wrong.
+
+⛔ So there is no single sentence that is true of "cell 7" across this module.
+Every set states its own expectation, and main.js prints the right one for the
+set it just placed.
 
     01_traps.md SS10: calibrate on a known-good AND a known-bad case. The test
     harnesses in this project lied three separate times, each looking like a
-    product failure.
+    product failure -- and SS41 adds a fourth way to lie: getting the EXPECTED
+    RESULT backwards, which declares the run calibrated exactly when nothing
+    worked.
 
 """
 
@@ -269,7 +281,13 @@ def cells_stroke(height, font_ps):
 CELL_SETS = {"ladder": cells, "features": cells_features, "stroke": cells_stroke}
 
 
-def build(template, workdir, width, height, fps, font_name=None, size_pct=5.0,
+# ⛔ No `width` and no `size_pct`. Both were parameters, both were passed
+# by every caller, and neither was ever read: every cell set derives its
+# size from `font_px(height, 10.7)`, the pipeline's own default. A
+# parameter that is threaded through three layers and then ignored reads
+# like a knob -- and a diagnostic strip with a knob that does nothing is
+# the "lying harness" this module exists to be the opposite of.
+def build(template, workdir, height, fps, font_name=None,
           cell_set="ladder"):
     if not os.path.isdir(workdir):
         os.makedirs(workdir)
@@ -316,18 +334,16 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--template", required=True)
     ap.add_argument("--workdir", required=True)
-    ap.add_argument("--width", type=int, default=1080)
     ap.add_argument("--height", type=int, default=1920)
     ap.add_argument("--fps", type=float, default=29.97002997)
     ap.add_argument("--font", default=None)
-    ap.add_argument("--size-pct", type=float, default=5.0, dest="size_pct")
     # "features" is the v2 matrix: the regression set for every conclusion in
     # the module docstring. Selectable rather than dead code.
     ap.add_argument("--cells", default="ladder", choices=sorted(CELL_SETS))
     a = ap.parse_args()
 
-    manifest, notes, font_ps = build(a.template, a.workdir, a.width, a.height,
-                                     a.fps, a.font, a.size_pct, a.cells)
+    manifest, notes, font_ps = build(a.template, a.workdir, a.height,
+                                     a.fps, a.font, a.cells)
     sys.stdout.write(json.dumps({
         "ok": True,
         "manifest": manifest,

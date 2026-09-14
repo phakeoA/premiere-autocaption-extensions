@@ -92,8 +92,20 @@ PAIRS = [
     ("body text",              "text",       "bg",           "text"),
     ("field labels",           "label",      "bg",           "text"),
     ("hint text",              "hint",       "bg",           "text"),
-    ("slider readout",         "label",      "bg",           "text"),
-    ("slider readout, stock",  "hint",       "bg",           "text"),
+    # ⛔ THE READOUT IS A SUNKEN INPUT NOW, NOT AN <output> ON THE PANEL.
+    # These two pairs described the deleted element for one commit, and that is
+    # not a bookkeeping slip -- it reported 5.03:1 for a combination that was
+    # actually 4.17:1 and FAILING. The unmeasured-colour sweep at the bottom
+    # cannot catch this class at all: it asks only whether each hex LITERAL
+    # appears in some pair, and --hint did, against the wrong background.
+    # 🔑 The lesson this file already states, one level up: naming the background
+    # a colour is painted on is the whole measurement. When an element moves,
+    # its pair moves with it or the number becomes fiction.
+    ("number field",           "text",       "sunken",       "text"),
+    ("number field, at default", "hint",     "sunken",       "text"),
+    ("number field, disabled", "#8a8a8a",    "sunken",       "exempt"),
+    ("revert glyph",           "text",       "raised",       "text"),
+    ("revert glyph, disabled", "#6a6a6a",    "raised",       "exempt"),
     ("log text",               "#9a9a9a",    "sunken",       "text"),
     ("log, good",              "ok",         "sunken",       "text"),
     ("log, bad",               "bad",        "sunken",       "text"),
@@ -116,15 +128,15 @@ PAIRS = [
     ("primary button edge",    "accent",     "bg",           "nontext"),
     ("primary button face",    "accent-btn", "bg",           "decor"),
     ("rule under the title",   "#444",       "bg",           "decor"),
-    # The checkbox earns its boundary the same way the primary button does: the
-    # blue face is only 2.60:1 on the panel, so the --accent rim carries it. The
-    # tick inside has to be legible against that face, and the label beside it is
-    # ordinary text -- which is what makes the CHECKED state unmistakable even
-    # though the unchecked well is a documented deviation below.
-    ("checkbox tick",          "#ffffff",    "accent-btn",   "nontext"),
-    ("checkbox edge, checked", "accent",     "bg",           "nontext"),
-    ("checkbox face, checked", "accent-btn", "bg",           "decor"),
-    ("checkbox label",         "label",      "bg",           "text"),
+    # ⚠️ The checkbox's own pairs are token-for-token identical to ones already
+    # above it: its tick is `primary button text`, its checked rim is
+    # `focus ring`, its face is `primary button face`, its label is
+    # `field labels`, and its unchecked well is `slider groove`. Listing them
+    # again measures nothing new -- no code change can fail one without failing
+    # its twin -- so they are NOT repeated here. What IS listed is the one state
+    # with no twin.
+    # 🔻 A pair list is a list of combinations ON SCREEN, not a list of controls.
+    # Adding a row per control is how it silently becomes decoration.
     ("disabled button face",   "#3a3a3a",    "bg",           "exempt"),
     ("disabled button text",   "#8a8a8a",    "#3a3a3a",      "exempt"),
     ("disabled slider handle", "#6a6a6a",    "bg",           "exempt"),
