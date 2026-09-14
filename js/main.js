@@ -131,13 +131,21 @@ function setBusy(state) {
   $('go').disabled = state;
   $('go').textContent = state ? 'Working...' : 'Generate captions';
   var ids = ['source', 'track', 'mode', 'case', 'template', 'font',
-             'size', 'posy', 'posx', 'preview', 'reset'];
+             'stroke', 'preview', 'reset'];
   for (var i = 0; i < ids.length; i++) $(ids[i]).disabled = state;
-  /* Set LAST. This loop walks a hand-written id list, and a name that is not in
-     index.html throws here -- with `busy` already true if it were set first,
-     which wedges the panel on "Working..." with nothing in the log and no way
-     back. Assigning after the loop means a throw leaves the flag untouched. */
+  /* Set LAST of the two. This loop walks a hand-written id list, and a name that
+     is not in index.html throws here -- with `busy` already true if it were set
+     first, which wedges the panel on "Working..." with nothing in the log and no
+     way back. Assigning after the loop means a throw leaves the flag untouched. */
   busy = state;
+  /* ⚠️ AFTER `busy`, and that ordering is load-bearing. The slider rows have a
+     SECOND reason to be disabled (an outline that is switched off, a value
+     already at its default), so they are derived rather than set here -- and
+     renderControls reads `busy`. Reading it one line earlier read the PREVIOUS
+     state: at the end of a run `busy` was still true, the re-derive was a no-op,
+     and the thickness slider came back enabled with the outline off. The bug the
+     derive exists to prevent, caused by the ordering the comment above needs. */
+  renderControls();
 }
 
 /* ---- the style sliders --------------------------------------------------- */
@@ -151,35 +159,116 @@ function setBusy(state) {
    project's standing rule -- every field we do not write is one the template
    keeps, and the template has been right every time it was actually looked at.
    The readout says "stock" rather than "0.500" so the difference is visible. */
-var STOCK = { size: 10.7, posy: 0.5, posx: 0.5 };
+/* ⛔ THE STYLE CONTROLS ARE DATA, NOT FIVE PARALLEL LISTS.
+   Each of them needs the same six things: a default, a readout, a test for "is
+   it at its default", a flag to send, a reset, and a debounced re-bake. Those
+   used to be five hand-written lists -- STOCK, styleArgs, renderSliderLabels,
+   resetSliders and the oninput array -- so adding one control meant editing all
+   five, in five places, with nothing to catch the one you missed. Adding a
+   per-control revert button and a typed value would have made it seven.
+   One table means a new control is one row.
+
+   `send` is the whole reason the shapes differ, and each value is a measured
+   decision rather than a preference:
+     'always'  the size is written on every run; there is no "leave it alone".
+     'default' a trim at its default writes NOTHING, so the template's own
+               Position is never rewritten (01_traps.md 28). Sending it only
+               when it MOVED is what makes that true.
+     'stroke'  sent only while the outline checkbox is on, because a thickness
+               with no outline to apply it to is not a value at all.
+
+   ⚠️ The outline COLOUR is deliberately not a control: every shipped template's
+   stroke is ALREADY the same white as its fill, so the panel has to write one.
+   run_job.py derives it from the template's own fill. */
+var CONTROLS = [
+  { id: 'size',    num: 'sizeNum',    reset: 'sizeReset',
+    flag: '--size-pct',   def: 10.7, dp: 1, send: 'always' },
+  { id: 'strokew', num: 'strokewNum', reset: 'strokewReset',
+    flag: '--stroke-pct', def: 8,    dp: 1, send: 'stroke' },
+  { id: 'posy',    num: 'posyNum',    reset: 'posyReset',
+    flag: '--y',          def: 0.5,  dp: 3, send: 'default' },
+  { id: 'posx',    num: 'posxNum',    reset: 'posxReset',
+    flag: '--x',          def: 0.5,  dp: 3, send: 'default' }
+];
+
+function controlValue(c) { return parseFloat($(c.id).value); }
+function atDefault(c) { return controlValue(c) === c.def; }
+function strokeOn() { return $('stroke').checked; }
+
+/* Whether this control contributes its flag to the command line. The three
+   answers above, in one place, so styleArgs and the readout can never disagree
+   about which controls are live -- they ask the same function. */
+function sends(c) {
+  if (c.send === 'always') return true;
+  if (c.send === 'stroke') return strokeOn();
+  return !atDefault(c);
+}
 
 function styleArgs() {
-  var args = [];
-  args.push('--size-pct', $('size').value);
-  /* Compared as NUMBERS. An input's .value is a string, so '0.5' === 0.5 is
-     false and a stock slider would have sent a position on every run. */
-  if (parseFloat($('posy').value) !== STOCK.posy) args.push('--y', $('posy').value);
-  if (parseFloat($('posx').value) !== STOCK.posx) args.push('--x', $('posx').value);
+  /* The outline itself is a checkbox, not a slider, and it is sent in BOTH
+     states: a tick box reports the state of the thing it names, so unticking it
+     has to switch a template's own outline off rather than merely decline to
+     add one. run_job.py only writes it when the template actually has one. */
+  var args = ['--stroke', strokeOn() ? 'on' : 'off'];
+  for (var i = 0; i < CONTROLS.length; i++) {
+    var c = CONTROLS[i];
+    /* Compared as NUMBERS inside atDefault(). An input's .value is a string, so
+       '0.5' === 0.5 is false and a stock trim would ship a position every run. */
+    if (sends(c)) args.push(c.flag, $(c.id).value);
+  }
   return args;
 }
 
-function renderSliderLabels() {
-  $('sizeOut').textContent = parseFloat($('size').value).toFixed(1) + '%';
-  var pairs = [['posy', 'posyOut'], ['posx', 'posxOut']];
-  for (var i = 0; i < pairs.length; i++) {
-    var v = parseFloat($(pairs[i][0]).value);
-    var out = $(pairs[i][1]);
-    var stock = v === STOCK[pairs[i][0]];
-    out.textContent = stock ? 'stock' : v.toFixed(3);
-    out.className = stock ? 'stock' : '';
+/* Derive every control's enabled/readout state from one pass. Each condition is
+   computed here rather than written by whoever happened to change something --
+   two conditions taking turns setting one boolean is how a control ends up
+   enabled in a state neither of them meant, which is exactly what happened when
+   setBusy and the checkbox handler each set the thickness slider themselves. */
+function renderControls() {
+  for (var i = 0; i < CONTROLS.length; i++) {
+    var c = CONTROLS[i];
+    var v = controlValue(c);
+    var dead = busy || (c.send === 'stroke' && !strokeOn());
+    $(c.id).disabled = dead;
+    $(c.num).disabled = dead;
+    /* The revert button is also the "is this at its default" indicator: greyed
+       out means there is nothing to revert. That is what carries the meaning the
+       words "stock" and "off" used to carry in the old read-only readout.
+       ⚠️ `dead`, not just `busy`. Untick the outline after moving Thickness and
+       the slider greys out while its revert stayed lit -- a live button on a
+       dead row, offering to change a value nothing is reading. */
+    $(c.reset).disabled = dead || atDefault(c);
+    /* Only when the field is not focused. Rewriting .value under the caret
+       resets the selection and eats a keystroke mid-type, so a typed "10." can
+       never survive long enough to become "10.7". */
+    if (document.activeElement !== $(c.num)) $(c.num).value = v.toFixed(c.dp);
+    $(c.num).className = sends(c) ? '' : (c.send === 'stroke' ? 'off' : 'stock');
   }
 }
 
+/* Accept a typed number, clamped to the slider's own range. `parseFloat` of an
+   empty or half-typed field is NaN, which would otherwise propagate into the
+   command line as the string "NaN" and make argparse reject the whole run. */
+function applyTyped(c) {
+  var el = $(c.num);
+  var v = parseFloat(el.value);
+  if (isNaN(v)) return;
+  var lo = parseFloat($(c.id).min), hi = parseFloat($(c.id).max);
+  $(c.id).value = Math.max(lo, Math.min(hi, v));
+  renderControls();
+  schedulePreview();
+}
+
+function resetControl(c) {
+  $(c.id).value = c.def;
+  renderControls();
+  schedulePreview();
+}
+
 function resetSliders() {
-  $('size').value = STOCK.size;
-  $('posy').value = STOCK.posy;
-  $('posx').value = STOCK.posx;
-  renderSliderLabels();
+  $('stroke').checked = false;
+  for (var i = 0; i < CONTROLS.length; i++) $(CONTROLS[i].id).value = CONTROLS[i].def;
+  renderControls();
   schedulePreview();
 }
 
@@ -359,7 +448,7 @@ function placePreview() {
     return python(args);
   }).then(function (out) {
     var d = JSON.parse(out);
-    say('preview: ' + d.font_size + ' px, ' + d.fits);
+    say('preview: ' + d.font_size + ' px, outline ' + d.stroke + ', ' + d.fits);
     return host('acPlace(' + JSON.stringify(d.manifest) + ', ' + trackIndex + ')');
   }).then(function (r) {
     if (!r.ok) throw new Error(r.error);
@@ -511,9 +600,14 @@ $('bisect').onclick = function () {
   var t = parseInt($('track').value, 10);
   var workdir = path.join(os.tmpdir(), 'autocaption_matrix_' + Date.now())
     .replace(/\\/g, '/');
+  /* Bisect what is actually switched on. With the outline off, the useful strip
+     is the width ladder; with it on, the outline is the newest and least-proven
+     thing on the clip and its own strip answers three questions at once -- does
+     a baked stroke render, which width reads, and which draw order is right. */
+  var cellSet = $('stroke').checked ? 'stroke' : 'ladder';
   setBusy(true);
   dropPreview();
-  say('--- style matrix on V' + (t + 1) + ' ---');
+  say('--- style matrix (' + cellSet + ') on V' + (t + 1) + ' ---');
 
   var args = [
     EXT + '/tools/style_matrix.py',
@@ -521,7 +615,8 @@ $('bisect').onclick = function () {
     '--workdir', workdir,
     '--width', String(ctx.width),
     '--height', String(ctx.height),
-    '--fps', String(ctx.fps)
+    '--fps', String(ctx.fps),
+    '--cells', cellSet
   ];
   if ($('font').value) args.push('--font', $('font').value);
 
@@ -540,7 +635,17 @@ $('bisect').onclick = function () {
     say('project panel: ' + r.projectItemsBefore + ' -> ' + r.projectItemsAfter +
         ' (' + (added ? '+' + added + ' LEFT BEHIND' : 'no items added') + ')',
         added ? 'bad' : 'good');
-    say('NOW SCRUB V' + (t + 1) + '. Cell 7 at 21s MUST be invisible.');
+    /* Each cell set calibrates differently, so the instruction has to name the
+       right cell AND the right expectation. A generic "cell 7 must be invisible"
+       is worse than no instruction beside a strip where cell 7 must instead be
+       VISIBLY HEAVIER -- it declares the run calibrated exactly when nothing
+       worked. */
+    say('NOW SCRUB V' + (t + 1) + '. ' + (cellSet === 'stroke'
+        ? 'Cell 8 at 24s MUST be invisible. Cell 7 at 21s is a WHITE outline '
+          + 'on WHITE text: it must look HEAVIER than cell 0 at 0s, with no '
+          + 'dark rim. If 7 and 0 look identical, the outline write never '
+          + 'reached the renderer and cells 1-6 mean nothing.'
+        : 'Cell 7 at 21s MUST be invisible.'));
   }).catch(function (e) {
     say(e.message, 'bad');
   }).then(function () {
@@ -551,14 +656,39 @@ $('bisect').onclick = function () {
 $('source').onchange = updateHint;
 $('preview').onclick = function () { if (!busy) placePreview(); };
 $('reset').onclick = function () { if (!busy) resetSliders(); };
-/* `input` fires while dragging, `change` on keyboard and on release. The label
-   must track the handle, so it is updated on every input event; only the
-   expensive re-bake is debounced. */
-var sliders = ['size', 'posy', 'posx'];
-for (var s = 0; s < sliders.length; s++) {
-  $(sliders[s]).oninput = function () { renderSliderLabels(); schedulePreview(); };
+/* One wiring pass over the table, so a new control is a row and nothing else.
+   `input` fires while dragging and on every keystroke; the readout has to track
+   the handle live, so it updates on every event and only the expensive re-bake
+   is debounced. */
+for (var s = 0; s < CONTROLS.length; s++) {
+  (function (c) {
+    $(c.id).oninput = function () { renderControls(); schedulePreview(); };
+    $(c.num).oninput = function () { applyTyped(c); };
+    /* `change` as well: a typed value the browser clamps on blur, or one
+       committed with Enter, arrives here and not through `input`. */
+    $(c.num).onchange = function () { applyTyped(c); renderControls(); };
+    /* ⚠️ And `blur` REWRITES the field unconditionally. renderControls refuses
+       to touch a focused field -- otherwise a typed "10." is rewritten under the
+       caret and can never become "10.7" -- so a field left empty or half-typed
+       keeps showing that text after the user clicks away: the control still
+       holds its real value and still sends it, while the panel displays
+       nothing. Restoring on the way out is what closes that gap. */
+    $(c.num).onblur = function () {
+      $(c.num).value = controlValue(c).toFixed(c.dp);
+      renderControls();
+    };
+    $(c.reset).onclick = function () { if (!busy) resetControl(c); };
+  })(CONTROLS[s]);
 }
-renderSliderLabels();
+/* ⚠️ The IIFE is not decoration. `var` is function-scoped, so a handler that
+   closed over the loop variable would see the LAST control for every row --
+   four revert buttons all resetting Horizontal. ES5 has no `let` here. */
+
+/* A checkbox has no `input` drag to debounce, but it goes through the SAME
+   debounce anyway: a click while a slider's 300 ms window is still open would
+   otherwise start a second bake and the two would race onto the same track. */
+$('stroke').onchange = function () { renderControls(); schedulePreview(); };
+renderControls();
 
 if (!cep) {
   showBlocked('This panel must run inside Premiere Pro.');

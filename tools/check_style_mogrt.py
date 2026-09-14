@@ -42,9 +42,13 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import check_panel_args                # noqa: E402
 import list_fonts                      # noqa: E402
+import run_job                         # noqa: E402
 import style_matrix                    # noqa: E402
 import style_mogrt as sm               # noqa: E402
+
+TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 
 TEMPLATE_DIR = (r"C:\Program Files\Adobe\Adobe Premiere Pro 2020"
                 r"\Essential Graphics\Captions and Subtitles")
@@ -282,25 +286,309 @@ def run(templates, tmp):
         err = exc
     check("...but font WITH font_size is fine", err is None, repr(err))
 
-    section("9. every shipped template survives a full restyle")
+    section("9. the outline: both copies of the style, and every way it can lie")
+    # ⚠️ The character style lives in TWO places. mTextParam.mStyleSheet is the
+    # obvious one; mTextParam.mDefaultRun repeats it -- EMPTY in 12 of Adobe's 13
+    # sheets and populated in Simple Web Caption. Which one the renderer reads is
+    # unknown, so both are written, and this asserts that: a sheet-only write
+    # reads back perfectly from read_style while the render uses the other copy,
+    # which is this project's bug for the fifth time (01_traps.md SS42).
+    simple = os.path.join(TEMPLATE_DIR, "Simple Web Caption.mogrt")
+    with_run = [t for t in templates
+                if (sm.read_style(t)["sheets"] or [{}])[0].get("run_params")]
+    # ⛔ Names the condition the section actually needs -- that SIMPLE is the one
+    # with a run -- not merely that some template somewhere has one. The first
+    # version checked `isfile(simple) and len(with_run) >= 1`, which passes when
+    # a DIFFERENT template carries the run and then dies on an IndexError below.
+    have_fixture = simple in with_run
+    check("Simple Web Caption is the populated-mDefaultRun fixture",
+          have_fixture, "%d of %d templates carry a run: %s"
+          % (len(with_run), len(templates),
+             ", ".join(os.path.basename(t) for t in with_run) or "none"))
+
+    if not have_fixture:
+        # 🔻 SKIP, never crash. Section 9 used to index the fixture
+        # unconditionally, so a missing template raised out of run() and took
+        # sections 10 and 11 -- both older than this feature -- down with it,
+        # and the FAILURES summary never printed at all.
+        print("  -- skipping the rest of section 9: no fixture to test against")
+    else:
+        # The precondition the whole "syncing them is free" argument rests on,
+        # and which nothing checked: on a STOCK template the two copies already
+        # agree, so writing both cannot change a render that was previously
+        # consistent. If Adobe ever ships one where they disagree, the sync is a
+        # behaviour change rather than a tightening, and this says so.
+        drift = []
+        for t in templates:
+            for doc in sm._stylesheets(_xml(t)):
+                for param in sm._run_params(doc):
+                    for key in ("mFontName", "mFontSize", "mStrokeVisible",
+                                "mStrokeWidth", "mFillOverStroke"):
+                        if key in param and param[key] != sm._sheet_get(doc, key):
+                            drift.append((os.path.basename(t), key,
+                                          param[key], sm._sheet_get(doc, key)))
+        check("stock templates' two style copies already AGREE", not drift,
+              repr(drift[:3]) if drift else "checked every run param")
+
+        st_out = os.path.join(tmp, "stroke.mogrt")
+        rep = sm.restyle(simple, st_out, font_size=205, stroke=True,
+                         stroke_width=16, stroke_color=0x000000,
+                         fill_over_stroke=True)
+        got = sm.read_style(st_out)["sheets"][0]
+        check("outline visible is written", got["stroke_on"] is True,
+              repr(got["stroke_on"]))
+        check("outline width is written", got["stroke_width"] == 16,
+              repr(got["stroke_width"]))
+        check("outline colour is written", got["stroke_color"] == 0,
+              repr(got["stroke_color"]))
+        check("fill is drawn over the outline", got["fill_over_stroke"] is True,
+              repr(got["fill_over_stroke"]))
+
+        # 🔑 THE REPORT MUST BE EVIDENCE, NOT AN ECHO. It once held
+        # `bool(stroke)` -- the argument handed straight back -- so it read
+        # "outline on, 16 px" for a template that received neither. Asserting it
+        # against the file's own read-back is what makes it mean anything.
+        check("the report matches what the FILE now holds, not what was asked",
+              (rep["stroke"], rep["stroke_width"])
+              == (got["effective_stroke_on"], got["effective_stroke_width"]),
+              "report %r vs file %r" % ((rep["stroke"], rep["stroke_width"]),
+                                        (got["effective_stroke_on"],
+                                         got["effective_stroke_width"])))
+        # The divergence read_style exposes, finally compared. Nothing read these
+        # two fields before, which made them decoration.
+        check("the two copies agree after the write",
+              (got["stroke_on"], got["stroke_width"])
+              == (got["effective_stroke_on"], got["effective_stroke_width"]),
+              "sheet %r vs effective %r"
+              % ((got["stroke_on"], got["stroke_width"]),
+                 (got["effective_stroke_on"], got["effective_stroke_width"])))
+
+        run = sm._run_params(sm._stylesheets(_xml(st_out))[0])[0]
+        check("the DEFAULT RUN got the outline too, not just the sheet",
+              run.get("mStrokeVisible") is True and run.get("mStrokeWidth") == 16,
+              repr((run.get("mStrokeVisible"), run.get("mStrokeWidth"))))
+        check("...its DRAW ORDER too, which nothing checked on the run before",
+              run.get("mFillOverStroke") is True, repr(run.get("mFillOverStroke")))
+        check("...and its colour, through the float-channel path",
+              (run.get("mStrokeRed"), run.get("mStrokeGreen"),
+               run.get("mStrokeBlue")) == (0, 0, 0),
+              repr((run.get("mStrokeRed"), run.get("mStrokeGreen"),
+                    run.get("mStrokeBlue"))))
+        check("...and the font size, which used to reach only the sheet",
+              run.get("mFontSize") == 205, repr(run.get("mFontSize")))
+
+        # Bytes, not round-trips. Adobe writes a full colour channel as the int
+        # `1`; writing it back as `1.0` is the same number, a different blob, and
+        # a BinaryHash churned for nothing. font_size is covered here too: it is
+        # the field the run-sync newly touches, and the older no-op test runs
+        # against Bold Web Caption, whose run is empty and proves nothing.
+        stock_sheet = sm.read_style(simple)["sheets"][0]
+        for label, kwargs in (
+                ("every outline field written back to itself",
+                 {"stroke_width": stock_sheet["stroke_width"],
+                  "stroke_color": stock_sheet["stroke_color"],
+                  "fill_over_stroke": stock_sheet["fill_over_stroke"]}),
+                ("white re-written through the float-channel path",
+                 {"stroke_color": 0xFFFFFF}),
+                ("the font SIZE written back to itself, on the run template",
+                 {"font_size": stock_sheet["size"]})):
+            o = os.path.join(tmp, "stroke_noop.mogrt")
+            r = sm.restyle(simple, o, **kwargs)
+            check("no-op: %s rewrites no blob" % label, r["blobs"] == 0,
+                  repr(r["blobs"]))
+
+    # ---- the refusals, each asserted on its OWN message ---------------------
+    # ⛔ `except StyleError` alone counts an unrelated failure as the guard
+    # firing. In a file whose premise is that harnesses lie, "something raised"
+    # is not the same claim as "THIS guard refused it".
+    def refusal(**kwargs):
+        try:
+            sm.restyle(bold, os.path.join(tmp, "refuse.mogrt"), **kwargs)
+        except sm.StyleError as exc:
+            return str(exc)
+        return ""
+
+    msg = refusal(stroke=True)
+    check("outline without a width is REFUSED (1 px is a hairline)",
+          "stroke_width" in msg, repr(msg[:70]))
+    msg = refusal(stroke=True, stroke_width=0)
+    check("a zero width is REFUSED", "positive" in msg, repr(msg[:70]))
+
+    # Calibrated on the mistake this feature invites: every shipped template's
+    # outline is ALREADY the same white as its fill, so flipping visibility alone
+    # does not draw an outline -- it just thickens the letters.
+    same_colour = 0
+    for t in templates:
+        try:
+            sm.restyle(t, os.path.join(tmp, "s2.mogrt"), stroke=True,
+                       stroke_width=16)
+        except sm.StyleError as exc:
+            same_colour += "same colour as the text fill" in str(exc)
+    check("an outline matching the fill is REFUSED, on every template, BY NAME",
+          same_colour == len(templates), "%d/%d" % (same_colour, len(templates)))
+
+    err = None
+    try:
+        sm.restyle(bold, os.path.join(tmp, "s3.mogrt"), font_size=120)
+    except Exception as exc:              # noqa: BLE001
+        err = exc
+    check("...but an unrelated write does NOT trip that guard", err is None,
+          repr(err))
+
+    # ---- the honesty rule, and it has to be calibrated ---------------------
+    # A requested field that lands NOWHERE must raise. Proved by handing restyle
+    # a template whose sheet genuinely lacks the key, built here by deleting it
+    # -- because a rule that has never seen the failure it names has not been
+    # shown to catch it (01_traps.md SS10).
+    stripped = os.path.join(tmp, "no_stroke_field.mogrt")
+    outer = sm._read_zip(bold)
+    newouter = []
+    for name, payload in outer:
+        if name == sm.PRGRAPHIC:
+            inner = sm._read_zip(payload)
+            iname, iraw = inner[0]
+
+            def drop(doc):
+                doc["mTextParam"]["mStyleSheet"].pop("mStrokeWidth", None)
+
+            xml2, _seen, _ch = sm._map_source_text(sm._gunzip(iraw), drop)
+            payload = sm._write_zip([(iname, sm._gzip(xml2, iraw))] + inner[1:],
+                                    template=payload)
+        newouter.append((name, payload))
+    with open(stripped, "wb") as fh:
+        fh.write(sm._write_zip(newouter, template=bold))
+
+    check("the stripped fixture really has no mStrokeWidth",
+          sm.read_style(stripped)["sheets"][0]["stroke_width"] is None,
+          repr(sm.read_style(stripped)["sheets"][0]["stroke_width"]))
+    landed = None
+    try:
+        sm.restyle(stripped, os.path.join(tmp, "s5.mogrt"), stroke=True,
+                   stroke_width=16, stroke_color=0x000000)
+    except sm.StyleError as exc:
+        landed = str(exc)
+    check("a write that lands NOWHERE raises instead of reporting success",
+          landed is not None and "mStrokeWidth" in (landed or ""),
+          repr((landed or "")[:90]))
+
+    # ---- the outline colour, which used to be a hardcoded dead end ---------
+    check("outline_color picks black for white text",
+          sm.outline_color(0xFFFFFF) == 0x000000)
+    check("...white for black text", sm.outline_color(0x000000) == 0xFFFFFF)
+    check("...black when the fill is unreadable", sm.outline_color(None) == 0)
+    # The property that matters: it can never return the fill, which is the
+    # condition restyle refuses and the panel has no control to escape.
+    clash = [c for c in (0x000000, 0xFFFFFF, 0x808080, 0x7F7F7F, 0x123456,
+                         0xFFFF00, 0x0000FF)
+             if sm.outline_color(c) == c]
+    check("...and NEVER returns the fill it was given", not clash,
+          repr(["0x%06X" % c for c in clash]))
+
+    # ---- the diagnostic escape hatch --------------------------------------
+    # It exists so the matrix can BUILD its known-bad cell. Proved THROUGH the
+    # matrix, not by calling restyle directly: what needs to work is the path the
+    # Diagnostics button takes.
+    mx = os.path.join(tmp, "mx_stroke")
+    err = None
+    try:
+        _man, notes, _f = style_matrix.build(bold, mx, 1080, 1920, 29.97,
+                                             "Arial", cell_set="stroke")
+    except Exception as exc:              # noqa: BLE001
+        notes, err = [], exc
+    check("the matrix can BUILD the stroke strip end to end", err is None,
+          repr(err))
+    if notes:
+        c7 = sm.read_style(os.path.join(mx, "matrix_07.mogrt"))["sheets"][0]
+        check("...and cell 7 really is an outline the colour of the fill",
+              c7["stroke_on"] is True and c7["stroke_color"] == c7["fill"],
+              "stroke 0x%06X vs fill 0x%06X"
+              % (c7["stroke_color"] or 0, c7["fill"] or 0))
+        c8 = sm.read_style(os.path.join(mx, "matrix_08.mogrt"))
+        check("...and cell 8 really is pushed off frame",
+              c8["position"] is not None and c8["position"][1] > 1.0,
+              repr(c8["position"]))
+        # SS32: a label that was TYPED beside a value instead of READ OUT of it
+        # is how a strip came back naming cells that were not what they said.
+        widths = [sm.read_style(os.path.join(mx, "matrix_%02d.mogrt" % i))
+                  ["sheets"][0]["stroke_width"] for i in (1, 2, 3, 4)]
+        check("every ladder cell's label states the px it actually baked",
+              all(("%d px" % w) in notes[i]["label"]
+                  for i, w in zip((1, 2, 3, 4), widths)),
+              repr([notes[i]["label"] for i in (1, 2, 3, 4)]))
+
+    # ⛔ DERIVED, not hand-typed. check_panel_args already walks the import graph
+    # to find what actually runs while Premiere is in front; a second hand-kept
+    # list of the same thing drifts the day a module is added (01_traps.md SS17).
+    #
+    # 🔑 The derive earned itself immediately: the hand-typed triple it replaced
+    # did not include style_mogrt.py, so it never asked the question about the
+    # module where the flag LIVES. That one is excluded by name and for a stated
+    # reason -- it declares the parameter and reads it -- and everything else on
+    # the path must not mention it at all.
+    DEFINES_IT = "style_mogrt.py"
+    on_run_path = check_panel_args.runtime_modules(["run_job.py",
+                                                    "preview_clip.py"])
+    check("the escape hatch's own module is on the path and was not skipped",
+          DEFINES_IT in on_run_path, repr(on_run_path))
+    callers = [n for n in on_run_path if n != DEFINES_IT]
+    leaked = [n for n in callers
+              if "allow_invisible_stroke" in
+              open(os.path.join(TOOLS_DIR, n), encoding="utf-8").read()]
+    check("no module on the run path PASSES allow_invisible_stroke",
+          not leaked, "%d caller(s) checked: %s" % (len(callers), leaked or "none"))
+
+    # A width is a percent of the TEXT, so it has to survive the size slider.
+    check("stroke_px scales with the text, and never rounds to nothing",
+          (sm.stroke_px(205, 8) == 16 and sm.stroke_px(100, 8) == 8
+           and sm.stroke_px(10, 0.1) == 1),
+          "%s / %s / %s" % (sm.stroke_px(205, 8), sm.stroke_px(100, 8),
+                            sm.stroke_px(10, 0.1)))
+    # The two defaults that silently disagreed: argparse said 8.0 while
+    # resolve_style said 0.0, which floors to the 1 px hairline restyle refuses.
+    check("the outline default is ONE number, shared by argparse and the code",
+          run_job.DEFAULT_STROKE_PCT
+          == run_job.resolve_style.__defaults__[-1], "%r vs %r"
+          % (run_job.DEFAULT_STROKE_PCT, run_job.resolve_style.__defaults__[-1]))
+
+    section("10. every shipped template survives a full restyle")
+    # ⛔ The outline is in this sweep, and it was not before. Section 9 proves the
+    # write on ONE template -- and that one is the atypical one: Simple Web
+    # Caption is 0x0 point text and the only one with a populated run (SS34,
+    # SS42). Proving a new field only on the odd template out is not proving it.
     good = 0
     for t in templates:
         o = os.path.join(tmp, "all_" + os.path.basename(t))
         try:
+            fill = sm.read_style(t)["sheets"][0]["fill"]
             sm.restyle(t, o, font="Lato-Regular", font_size=50,
-                       position=(0.5, 0.9), scale=80, duration=2.0)
+                       position=(0.5, 0.9), scale=80, duration=2.0,
+                       stroke=True, stroke_width=4,
+                       stroke_color=sm.outline_color(fill),
+                       fill_over_stroke=True)
             st = sm.read_style(o)
-            if (st["sheets"][0]["font"] == "Lato-Regular"
-                    and st["position"] == (0.5, 0.9) and st["scale"] == 80.0):
+            sheet = st["sheets"][0]
+            if (sheet["font"] == "Lato-Regular"
+                    and st["position"] == (0.5, 0.9) and st["scale"] == 80.0
+                    and sheet["stroke_on"] is True
+                    and sheet["stroke_width"] == 4
+                    # The outline must differ from the fill on EVERY template,
+                    # or it is not an outline -- the property outline_color
+                    # exists to guarantee and this is where it is exercised
+                    # across all ten rather than on hand-picked values.
+                    and sheet["stroke_color"] != sheet["fill"]
+                    # And both copies must agree, on every template, not just
+                    # the one that happens to have a second copy.
+                    and sheet["effective_stroke_width"] == 4):
                 good += 1
             else:
-                print("   odd:", os.path.basename(t), st["position"], st["scale"])
+                print("   odd:", os.path.basename(t), st["position"], st["scale"],
+                      sheet["stroke_on"], sheet["stroke_width"])
         except Exception as exc:      # noqa: BLE001
             print("   THREW:", os.path.basename(t), exc)
-    check("all templates restyle correctly", good == len(templates),
-          "%d/%d" % (good, len(templates)))
+    check("all templates restyle correctly, outline included",
+          good == len(templates), "%d/%d" % (good, len(templates)))
 
-    section("10. duration must FLOOR to the frame count asked for")
+    section("11. duration must FLOOR to the frame count asked for")
     fps = 29.97002997
     off = []
     for secs in (0.2, 0.5, 1.0, 1.5, 2.0, 3.5035, 7.0):

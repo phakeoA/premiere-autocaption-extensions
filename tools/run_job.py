@@ -49,21 +49,34 @@ def discard(path):
         pass
 
 
+# The panel's own default, named once. It is argparse's default AND
+# resolve_style's, because the two drifted the moment they were written
+# separately: resolve_style defaulted to 0.0, which stroke_px floors to the 1 px
+# hairline that style_mogrt refuses to accept from anyone else.
+DEFAULT_STROKE_PCT = 8.0
+
+
 def _face_and_box(template, font_name):
-    """(face, postscript_name, box_width, tracking) for whatever font will RENDER.
+    """(face, postscript_name, box_width, tracking, sheet) for whatever font
+    will RENDER.
 
     Which is not always the font the panel chose. If no font is picked, or the
     chosen one cannot be opened, the template keeps its own typeface -- so that
     is the one to measure. Reverse-mapping its PostScript name back to a file is
     what makes a size-only run measurable at all.
+
+    `sheet` is the template's own style as read, or None when it has none this
+    module can decode. The outline needs three things out of it that the font
+    measurement does not: the size it is a percent OF, the fill it has to
+    contrast against, and whether the template already draws an outline.
     """
     try:
         info = style_mogrt.read_style(template)
     except style_mogrt.StyleError:
-        return None, None, 0, 0
+        return None, None, 0, 0, None
     sheets = info.get("sheets") or []
     if not sheets:
-        return None, None, 0, 0
+        return None, None, 0, 0, None
 
     width = sheets[0].get("box", (0, 0))[0] or 0
     if width <= 0:
@@ -85,13 +98,14 @@ def _face_and_box(template, font_name):
         if not path:
             continue
         try:
-            return font_metrics.Font(path), ps, width, tracking
+            return font_metrics.Font(path), ps, width, tracking, sheets[0]
         except (font_metrics.FontError, OSError):
             continue
-    return None, None, width, tracking
+    return None, None, width, tracking, sheets[0]
 
 
-def resolve_style(template, height, font_name, size_pct):
+def resolve_style(template, height, font_name, size_pct,
+                  stroke=False, stroke_pct=DEFAULT_STROKE_PCT):
     """(style, budget) -- ONE decision, because they must never disagree.
 
     ⛔ THESE WERE TWO FUNCTIONS AND THE SPLIT WAS A BUG. `resolve_style` baked a
@@ -114,19 +128,54 @@ def resolve_style(template, height, font_name, size_pct):
     already places the caption correctly and every value tried moved it away from
     right (SS28). The comp rebuild is not written either: v6 showed it breaks
     rendering outright (SS29).
-    """
-    face, chosen_ps, width, tracking = _face_and_box(template, font_name)
-    if face is None:
-        return {}, None
 
-    font_size = style_mogrt.font_px(height, size_pct)
-    style = {"font_size": font_size}
-    # Bake the family only when it resolved to a real PostScript name. Baking a
-    # family name instead would be a silent no-op: Premiere falls back without
-    # complaining, so it looks like it worked (SS21).
-    if chosen_ps:
-        style["font"] = chosen_ps
-    return style, font_metrics.LineBudget(face, font_size, width, tracking)
+    🔑 THE OUTLINE IS WRITTEN IN BOTH STATES, BUT ONLY WHEN THERE IS SOMETHING TO
+    WRITE. A checkbox reports the state of the thing it names, so unticking it
+    has to switch a template's own outline OFF, not merely decline to add one --
+    that is why `off` is a write at all. But it is a write only when the template
+    actually draws one.
+    ⛔ Sending `stroke=False` unconditionally was a REGRESSION, and a bad one:
+    it made `wants_blob` true on every single run, which (a) put the blob
+    decode/encode on the default path 38 times per job for nothing, and (b) armed
+    `restyle`'s "no text style sheet" refusal on templates that previously
+    rendered fine untouched -- so a user's own non-text .mogrt went from working
+    to killing the job at pct 80, after transcription and after the .srt.
+    Asking the template first costs one field of a read we already do.
+    """
+    face, chosen_ps, width, tracking, sheet = _face_and_box(template, font_name)
+    sheet = sheet or {}
+
+    # The size the text will RENDER at, which is the size the outline is a
+    # percent of -- ours when we bake one, the template's own when we do not.
+    if face is None:
+        style, budget, base_px = {}, None, sheet.get("size")
+    else:
+        base_px = style_mogrt.font_px(height, size_pct)
+        style = {"font_size": base_px}
+        # Bake the family only when it resolved to a real PostScript name. Baking
+        # a family name instead would be a silent no-op: Premiere falls back
+        # without complaining, so it looks like it worked (SS21).
+        if chosen_ps:
+            style["font"] = chosen_ps
+        budget = font_metrics.LineBudget(face, base_px, width, tracking)
+
+    if stroke and base_px:
+        style["stroke"] = True
+        style["stroke_width"] = style_mogrt.stroke_px(base_px, stroke_pct)
+        # Derived from the template's own fill, never hardcoded: an outline the
+        # same colour as the text is not an outline, and the panel has no colour
+        # control to offer as an escape. See style_mogrt.outline_color.
+        style["stroke_color"] = style_mogrt.outline_color(sheet.get("fill"))
+        # Every template ships the outline painted OVER the fill, where half its
+        # width eats inward and a heavy outline closes up the letterforms. A
+        # caption outline reads correctly the other way round, so this is flipped
+        # with the outline and left alone without it.
+        # ⚠️ UNVERIFIED IN PREMIERE -- the style matrix's `stroke` cell set pins
+        # both orderings side by side so one scrub settles it.
+        style["fill_over_stroke"] = True
+    elif sheet.get("stroke_on"):
+        style["stroke"] = False
+    return style, budget
 
 
 def build(job):
@@ -141,7 +190,9 @@ def build(job):
     if not os.path.isdir(workdir):
         os.makedirs(workdir)
 
-    style, budget = resolve_style(job.template, job.height, job.font, job.size_pct)
+    style, budget = resolve_style(job.template, job.height, job.font,
+                                  job.size_pct, job.stroke == "on",
+                                  job.stroke_pct)
     # Written ONLY when asked for. The stock template is correct, so the default
     # is to leave it alone rather than re-assert a value (01_traps.md SS28).
     #
@@ -195,6 +246,19 @@ def build(job):
         emit(stage="chunk", pct=72,
              msg="No font could be measured, so size and font were left alone "
                  "and the template renders as Adobe shipped it")
+    # ⛔ The outline is NOT reported here, even though this is where the other
+    # settings are. Nothing has been baked yet at pct 72, so any line printed now
+    # could only restate the request -- which is how "Outline on, 16 px" came to
+    # be printed for a template that received neither. It is reported after the
+    # captions are built, out of what restyle() says it actually wrote.
+    #
+    # The one thing worth saying up front is a refusal, because it changes what
+    # the user should do next rather than describing what happened.
+    if job.stroke == "on" and not style.get("stroke"):
+        emit(stage="chunk", pct=73,
+             msg="Outline was asked for but this template's text size could not "
+                 "be read, so there is nothing to size an outline against and "
+                 "it was left off")
     chunks = chunker.chunk_words(result["words"], mode=job.mode, case=job.case,
                                  fits=budget)
     if not chunks:
@@ -249,13 +313,33 @@ def build(job):
             smaller = budget.max_size(c["text"])
             if smaller and smaller < style["font_size"]:
                 this = dict(style, font_size=smaller)
+                # The outline is a percent OF THE TEXT, so a caption that was
+                # sized down has to take its outline down with it. Leaving the
+                # run-wide width here would put a heavier outline on the one
+                # caption with the smallest letters -- which is the caption least
+                # able to survive it.
+                if this.get("stroke"):
+                    this["stroke_width"] = style_mogrt.stroke_px(smaller,
+                                                                 job.stroke_pct)
                 shrunk += 1
-        style_mogrt.restyle(job.template, out, duration=seconds, fps=fps,
-                            text=c["text"], position=position, scale=scale,
-                            **this)
+        report = style_mogrt.restyle(job.template, out, duration=seconds,
+                                     fps=fps, text=c["text"],
+                                     position=position, scale=scale, **this)
         # The manifest is consumed by acPlace(), which places at SEQUENCE time.
         items.append({"text": c["text"], "t0": round(c["t0"] + offset, 4),
                       "mogrt": out})
+
+    # 🔑 READ BACK OUT OF THE BAKE, not out of the request. `report["stroke"]` is
+    # what the .mogrt now HOLDS, so this line cannot claim an outline the file
+    # did not receive -- the failure mode 01_traps.md SS1 is entirely about, and
+    # the one an earlier version of this very message had.
+    if report.get("stroke"):
+        emit(stage="templates", pct=86,
+             msg="Outline baked: %s px, #%06X" % (report["stroke_width"],
+                                                  this.get("stroke_color", 0)))
+    elif "stroke" in style:
+        emit(stage="templates", pct=86,
+             msg="This template draws its own outline; it was switched off")
     if shrunk:
         emit(stage="templates", pct=85,
              msg="%d caption(s) held a word too wide for the box; "
@@ -286,6 +370,14 @@ def main():
     # resolution. 10.7% = 205 px on a 1920-tall frame, the size the USER picked
     # from matrix v6.
     ap.add_argument("--size-pct", type=float, default=10.7, dest="size_pct")
+    # ⛔ on/off rather than a store_true FLAG, because "off" has to be sayable.
+    # This is the one style field written in BOTH states -- see resolve_style --
+    # and a flag that can only be present cannot express the off state at all.
+    ap.add_argument("--stroke", choices=("on", "off"), default="off")
+    # Percent of the TEXT size, not of the frame and not pixels, so one number
+    # survives both the size slider and the sequence resolution.
+    ap.add_argument("--stroke-pct", type=float, default=DEFAULT_STROKE_PCT,
+                    dest="stroke_pct")
     # Normalized, 0.5 is centre. DEFAULT None = do not write position at all;
     # the stock template already places the caption correctly (01_traps.md SS28).
     # y is a fine TRIM: it clips off the bottom of frame past about 0.63.

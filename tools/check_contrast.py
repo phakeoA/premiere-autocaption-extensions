@@ -116,9 +116,20 @@ PAIRS = [
     ("primary button edge",    "accent",     "bg",           "nontext"),
     ("primary button face",    "accent-btn", "bg",           "decor"),
     ("rule under the title",   "#444",       "bg",           "decor"),
+    # The checkbox earns its boundary the same way the primary button does: the
+    # blue face is only 2.60:1 on the panel, so the --accent rim carries it. The
+    # tick inside has to be legible against that face, and the label beside it is
+    # ordinary text -- which is what makes the CHECKED state unmistakable even
+    # though the unchecked well is a documented deviation below.
+    ("checkbox tick",          "#ffffff",    "accent-btn",   "nontext"),
+    ("checkbox edge, checked", "accent",     "bg",           "nontext"),
+    ("checkbox face, checked", "accent-btn", "bg",           "decor"),
+    ("checkbox label",         "label",      "bg",           "text"),
     ("disabled button face",   "#3a3a3a",    "bg",           "exempt"),
     ("disabled button text",   "#8a8a8a",    "#3a3a3a",      "exempt"),
     ("disabled slider handle", "#6a6a6a",    "bg",           "exempt"),
+    ("disabled checkbox label", "#8a8a8a",   "bg",           "exempt"),
+    ("disabled checkbox face", "raised",     "bg",           "exempt"),
 ]
 
 #   decor      a separator or an edge on an already-identifiable control. WCAG
@@ -141,10 +152,18 @@ DEVIATIONS = {
     "control border": "Adobe's own controls sit at ~1.5:1 against the panel; "
                       "raising it means a light border that does not read as "
                       "Premiere. Surfaced to the USER as a trade-off, not hidden",
+    "checkbox well, unchecked": "the same sunken rail as the slider groove, and "
+                                "the same trade. The CHECKED state is what has "
+                                "to be readable and it is -- a blue face inside "
+                                "an --accent rim at 4.22:1, plus a label in "
+                                "ordinary text. An empty well at 3:1 needs a "
+                                "light border, which is the web-form look "
+                                "03_decisions.md 10 rules out",
 }
 PAIRS += [
     ("slider groove",          "sunken",     "bg",           "deviation"),
     ("control border",         "edge",       "raised",       "deviation"),
+    ("checkbox well, unchecked", "sunken",   "bg",           "deviation"),
 ]
 
 

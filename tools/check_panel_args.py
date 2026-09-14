@@ -58,24 +58,36 @@ _IMPORT = re.compile(r"^\s*import\s+([A-Za-z_][A-Za-z0-9_]*)", re.M)
 _SUBPROCESS_CALL = re.compile(r"subprocess\.(Popen|run|call|check_output|check_call)\s*\(")
 
 
-def _call_text(src, open_paren):
-    """The source of one call, from its '(' to the matching ')'.
+_PAIRS = {"(": ")", "[": "]", "{": "}"}
 
-    Bounded to the single call on purpose. Searching for `creationflags` by line,
-    or anywhere after the call, passes a call whose NEIGHBOUR sets the flag --
-    which is the same mistake style_mogrt.find_param() documents for unbounded
-    element matching (01_traps.md SS10).
+
+def _balanced(src, start):
+    """The source from the bracket at `start` to the one that closes it.
+
+    Bounded to that one construct on purpose. Searching for `creationflags` by
+    line, or anywhere after a call, passes a call whose NEIGHBOUR sets the flag
+    -- the same mistake style_mogrt.find_param() documents for unbounded element
+    matching (01_traps.md SS10).
     """
-    depth, i = 0, open_paren
+    opener = src[start]
+    closer = _PAIRS.get(opener)
+    if closer is None:
+        return src[start:]
+    depth, i = 0, start
     while i < len(src):
-        if src[i] == "(":
+        if src[i] == opener:
             depth += 1
-        elif src[i] == ")":
+        elif src[i] == closer:
             depth -= 1
             if depth == 0:
-                return src[open_paren:i + 1]
+                return src[start:i + 1]
         i += 1
-    return src[open_paren:]
+    return src[start:]
+
+
+def _call_text(src, open_paren):
+    """The source of one call, from its '(' to the matching ')'."""
+    return _balanced(src, open_paren)
 
 
 _PUSH = re.compile(r"\.push\s*\(")
@@ -98,6 +110,64 @@ def _pushed_flags(src):
 
 
 _INLINE = re.compile(r"^\s*\)")
+_CONCAT = re.compile(r"\.concat\s*\(\s*([A-Za-z_$][\w$]*)\s*\(\s*\)\s*\)")
+_TOP_TABLE = re.compile(r"^var\s+([A-Za-z_$][\w$]*)\s*=\s*[\[{]", re.M)
+
+
+def _table_flags(js, body):
+    """Flags declared in a module-level table the helper reads.
+
+    ⛔ Needed the day the panel's controls became DATA. `styleArgs()` used to
+    contain `args.push('--size-pct', ...)`, so every flag was a literal inside
+    the function. It now loops over a `CONTROLS` table and pushes `c.flag` --
+    better code, and invisible to a scanner that only reads the function body.
+    This check caught that on the very commit that caused it, which is the whole
+    argument for asserting against the REAL file and not only a fixture.
+
+    The rule is deliberately narrow: a module-level `var NAME = [...]` or
+    `{...}` whose name the helper mentions. Anything cleverer would be guessing,
+    and a scanner that guesses is the thing this file exists to replace.
+    """
+    out = set()
+    for m in _TOP_TABLE.finditer(js):
+        if re.search(r"\b%s\b" % re.escape(m.group(1)), body):
+            out |= set(_FLAG.findall(_balanced(js, m.end() - 1)))
+    return out
+
+
+def _concat_flags(js, window, seen=None):
+    """Flags contributed by helpers spliced in with `.concat(helper())`.
+
+    ⛔ THIS WAS A HOLE, and it was the same hole this whole file exists to close.
+    Five style flags -- --size-pct, --x, --y and both stroke flags -- are built
+    by styleArgs(), a function DEFINED ELSEWHERE and concat-ed onto each command
+    line. The scanner walks from the array literal to the call that consumes it,
+    so none of them were ever in the set it checked: run_job.py reported "13
+    flags ok" while the five that decide what a caption LOOKS like went
+    unexamined. A stale one there is precisely the --duration failure -- argparse
+    exits 2, the button dies, and nothing says why.
+
+    Reported as a problem when the helper cannot be found, rather than skipped: a
+    checker that cannot see part of a command line has stopped checking it.
+    """
+    seen = set() if seen is None else seen
+    flags, problems = set(), []
+    for name in _CONCAT.findall(window):
+        if name in seen:
+            continue
+        seen.add(name)
+        body = _function_body(js, name)
+        if body is None:
+            problems.append("main.js splices .concat(%s()) into a command line "
+                            "but no such function is defined -- its flags are "
+                            "unchecked" % name)
+            continue
+        flags |= (_pushed_flags(body) | set(_FLAG.findall(body))
+                  | _table_flags(js, body))
+        sub, subproblems = _concat_flags(js, body, seen)
+        flags |= sub
+        problems += subproblems
+    return flags, problems
 
 
 def spawns(js):
@@ -123,18 +193,27 @@ def spawns(js):
                     guessed at with a fixed-size window: a checker that cannot
                     tell which flags belong to a command has stopped checking,
                     and must say so instead of quietly passing.
+
+    A third source rides on top of any of them: `.concat(helper())`, which
+    splices in flags built by a function defined somewhere else entirely. See
+    _concat_flags -- that one was a hole covering every style flag the panel has.
+
+    Yields (script, flags, how, problems).
     """
     for m in _SPAWN.finditer(js):
         flags = set(_FLAG.findall(m.group(2)))
         tail = js[m.end():]
         if _INLINE.match(tail):
-            yield m.group(1), flags, "inline"
+            yield m.group(1), flags, "inline", []
             continue
         use = _CONSUMED.search(tail)
         if not use:
-            yield m.group(1), flags, "unresolved"
+            yield m.group(1), flags, "unresolved", []
             continue
-        yield m.group(1), flags | _pushed_flags(tail[:use.start()]), "window"
+        window = tail[:use.start()]
+        spliced, problems = _concat_flags(js, window)
+        yield (m.group(1), flags | _pushed_flags(window) | spliced,
+               "window", problems)
 
 
 def accepted(script):
@@ -301,13 +380,74 @@ _KNOWN_GOOD = ('proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,\n'
                '                        **{"creationflags": 0x08000000})\n')
 
 
+# The same calibration for rule 1's blind spot. A command line whose flags come
+# from a concat-ed helper is the shape that hid every style flag the panel has,
+# so the scanner has to be shown finding one -- and shown saying so when the
+# helper is missing.
+# The flags that decide what a caption looks like. Every one is built inside
+# styleArgs() and reaches the command line through .concat(), i.e. the exact
+# blind spot below -- so they are the set worth naming explicitly.
+_STYLE_FLAGS = {"--size-pct", "--stroke", "--stroke-pct", "--x", "--y"}
+
+_KNOWN_JS = """
+var FAKE_CONTROLS = [
+  { id: 'size', flag: '--size-pct' }
+];
+function styleArgsFake() {
+  var args = [];
+  for (var i = 0; i < FAKE_CONTROLS.length; i++) {
+    args.push(FAKE_CONTROLS[i].flag, 'x');
+  }
+  args.push('--stroke', 'on');
+  return args;
+}
+function go() {
+  var args = [
+    EXT + '/tools/run_job.py',
+    '--media', mediaPath
+  ].concat(styleArgsFake());
+  return runJob(args, noop);
+}
+"""
+
+
 def calibrate():
-    """Prove the scanner separates a hidden spawn from a visible one."""
+    """Prove each scanner separates the failure it names from its absence."""
     problems = []
     if not unhidden_spawns(_KNOWN_BAD):
         problems.append("scanner MISSED a bare subprocess.Popen")
     if unhidden_spawns(_KNOWN_GOOD):
         problems.append("scanner flagged a spawn that does pass creationflags")
+
+    found = dict((s, f) for s, f, _h, _p in spawns(_KNOWN_JS))
+    got = found.get("run_job.py", set())
+    if not {"--size-pct", "--stroke"} <= got:
+        problems.append("scanner MISSED the flags a .concat(helper()) splices in "
+                        "-- rule 1 is blind to every style flag: %s" % sorted(got))
+    broken = _KNOWN_JS.replace("function styleArgsFake", "function somethingElse")
+    if not any(p for _s, _f, _h, p in spawns(broken)):
+        problems.append("scanner stayed SILENT about a .concat() whose helper "
+                        "does not exist -- an unreadable command line read as ok")
+
+    # ⛔ AND AGAINST THE REAL FILE. A calibration that only ever runs on its own
+    # fixture proves the regex, not the coverage: `.concat(styleArgs(), extra)`
+    # or `args = args.concat(build(mode))` both fall out of _CONCAT silently, the
+    # fixture stays green, and run_job.py goes back to reporting "ok" over a set
+    # that is missing every flag that decides what a caption LOOKS like.
+    #
+    # It also closes the other half of the hole: nothing else here notices a flag
+    # that STOPS being sent. Delete the --stroke push and every rule above still
+    # passes -- flags-argparse-rejects and required-args are the only two -- while
+    # the checkbox silently does nothing.
+    real = dict((s, f) for s, f, _h, _p in spawns(open(MAIN_JS, encoding="utf-8").read()))
+    for script, must in (("run_job.py", _STYLE_FLAGS),
+                         ("preview_clip.py", _STYLE_FLAGS)):
+        gone = sorted(must - real.get(script, set()))
+        if gone:
+            problems.append("main.js no longer sends %s to %s -- those controls "
+                            "are dead, or the scanner has stopped seeing the "
+                            "helper that builds them"
+                            % (", ".join(gone), script))
     return problems
 
 
@@ -316,12 +456,15 @@ def main():
     problems = 0
     seen = 0
 
-    for script, flags, how in spawns(js):
+    for script, flags, how, splice in spawns(js):
         if not os.path.isfile(os.path.join(ROOT, "tools", script)):
             print("MISSING  main.js spawns tools/%s, which does not exist" % script)
             problems += 1
             continue
         seen += 1
+        for why in splice:
+            print("FAIL  %s" % why)
+        problems += len(splice)
         known = accepted(script)
         unknown = sorted(flags - known)
         # A conditional push (`if (font) args.push('--font', font)`) sits outside
@@ -398,7 +541,7 @@ def main():
         print("ok    %d element id(s) declared and read agree"
               % len(set(_JS_ID.findall(js))))
 
-    modules = runtime_modules([s for s, _f, _h in spawns(js)])
+    modules = runtime_modules([s for s, _f, _h, _p in spawns(js)])
     for name in modules:
         src = open(os.path.join(ROOT, "tools", name), encoding="utf-8").read()
         bare = unhidden_spawns(src)

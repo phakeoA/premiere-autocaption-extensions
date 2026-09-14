@@ -359,6 +359,81 @@ def _sheet_set(doc, key, value):
 
 
 # --------------------------------------------------------------------------
+# mDefaultRun -- the SECOND copy of the character style
+# --------------------------------------------------------------------------
+#
+# ⚠️ MEASURED 2026-09-14 across all 10 shipped templates (13 style sheets).
+# `mTextParam.mDefaultRun` is a list of runs, each carrying an `mStyleParam` that
+# repeats the same character style the sheet holds -- font, size, tracking, fill
+# and stroke. Twelve of the thirteen sheets ship it EMPTY; `Simple Web Caption`
+# ships one populated run, and its values agree with the sheet exactly.
+#
+# Which copy the renderer reads is NOT known, and guessing is how this project
+# lost two architectures (01_traps.md SS1). What IS known is that letting the two
+# disagree creates a field that reads back correctly from the sheet while the
+# render uses the other copy -- the exact silent-no-op shape that has cost this
+# project four separate bugs. So every style write goes to BOTH, and the question
+# of which one wins never has to be answered.
+#
+# 🔻 Note the run stores colour as three FLOAT channels, 0..1, not as the sheet's
+# packed integer. The only two colours this panel writes are black (0) and white
+# (0xFFFFFF), which are identical under any channel order, so the R<<16|G<<8|B
+# convention below is safe for them and UNVERIFIED for anything else.
+
+_RUN_COLOR_CHANNELS = {
+    "mFillColor":   ("mFillRed", "mFillGreen", "mFillBlue"),
+    "mStrokeColor": ("mStrokeRed", "mStrokeGreen", "mStrokeBlue"),
+}
+
+
+def _run_params(doc):
+    """Every mStyleParam in mDefaultRun. Empty for 12 of Adobe's 13 sheets."""
+    out = []
+    for run in doc["mTextParam"].get("mDefaultRun") or []:
+        if isinstance(run, dict) and isinstance(run.get("mStyleParam"), dict):
+            out.append(run["mStyleParam"])
+    return out
+
+
+def _style_set(doc, key, value):
+    """Write one character-style field to the sheet AND to every default run.
+
+    Only keys the run ALREADY carries are touched. Adding a field Adobe did not
+    write is a larger change than leaving it alone, and this exists to prevent
+    divergence, not to introduce structure.
+    """
+    wrote = _sheet_set(doc, key, value)
+    channels = _RUN_COLOR_CHANNELS.get(key)
+    for param in _run_params(doc):
+        if channels:
+            if all(c in param for c in channels):
+                v = int(value)
+                for c, shift in zip(channels, (16, 8, 0)):
+                    # Adobe writes a full channel as the INT `1`, not `1.0`, and
+                    # _dumps preserves the distinction -- so an integral channel
+                    # has to stay an int or writing white back over white would
+                    # change the blob's bytes for nothing.
+                    ch = ((v >> shift) & 0xFF) / 255.0
+                    param[c] = int(ch) if ch == int(ch) else ch
+        elif key in param:
+            param[key] = value
+    return wrote
+
+
+def _style_get(doc, key, default=None):
+    """The value that will RENDER: the default run's copy where one exists (it is
+    the more specific of the two), otherwise the sheet's."""
+    channels = _RUN_COLOR_CHANNELS.get(key)
+    for param in _run_params(doc):
+        if channels and all(c in param for c in channels):
+            return sum(int(round(param[c] * 255)) << shift
+                       for c, shift in zip(channels, (16, 8, 0)))
+        if not channels and key in param:
+            return param[key]
+    return _sheet_get(doc, key, default)
+
+
+# --------------------------------------------------------------------------
 # transform params (plain XML - no blob, no hash, no risk)
 # --------------------------------------------------------------------------
 
@@ -496,6 +571,23 @@ def read_style(mogrt_path):
             "size": _sheet_get(doc, "mFontSize"),
             "fill": _sheet_get(doc, "mFillColor"),
             "stroke_on": _sheet_get(doc, "mStrokeVisible"),
+            # ⚠️ EVERY shipped template ships mStrokeColor WHITE and mFillColor
+            # WHITE, with mStrokeVisible false. So flipping the toggle alone
+            # draws a white outline around white text: a feature that is
+            # invisible BY CONSTRUCTION, and would read as "the toggle is
+            # broken". restyle() refuses that combination rather than shipping
+            # it (see the stroke guards there).
+            "stroke_width": _sheet_get(doc, "mStrokeWidth"),
+            "stroke_color": _sheet_get(doc, "mStrokeColor"),
+            # false = the stroke is painted OVER the fill, so half its width
+            # eats inward into the letterform. Every template ships false.
+            "fill_over_stroke": _sheet_get(doc, "mFillOverStroke"),
+            # What will actually RENDER, which is the default run's copy where
+            # one exists. Reported separately so a divergence between the two
+            # copies is visible rather than inferred.
+            "effective_stroke_on": _style_get(doc, "mStrokeVisible"),
+            "effective_stroke_width": _style_get(doc, "mStrokeWidth"),
+            "run_params": len(_run_params(doc)),
             # (mWidth, mHeight) of the PARAGRAPH box, in this template's own comp
             # pixels. Text wider than mWidth wraps; lines past mHeight are not
             # drawn. (0, 0) means point text -- no box, so nothing to overflow.
@@ -599,9 +691,52 @@ def font_px(height, size_pct):
     return max(1, int(round(height * size_pct / 100.0)))
 
 
+def outline_color(fill):
+    """The outline colour for a caption whose text fill is `fill`.
+
+    Black, unless the text itself is dark -- then white.
+
+    ⛔ THIS REPLACED A HARDCODED BLACK, and the reason is a dead end the panel
+    could not have escaped. Every colour this module writes has to differ from
+    the fill or it is not an outline (see restyle's guard), and the panel has no
+    colour control to offer. On a template with dark text, a hardcoded black
+    raised a StyleError telling the user to "pass stroke_color" -- advice with no
+    control behind it, thrown per-caption AFTER transcription and after the .srt
+    was written. Deriving the colour deletes the error path instead of wording it
+    better: there is no template for which this returns the fill.
+
+    Rec. 709 luma on the packed 0xRRGGBB int. The threshold only has to separate
+    "dark text" from "light text", so its exact value is not load-bearing.
+    """
+    if fill is None:
+        return 0x000000
+    v = int(fill)
+    r, g, b = (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF
+    return 0xFFFFFF if (0.2126 * r + 0.7152 * g + 0.0722 * b) < 128 else 0x000000
+
+
+def stroke_px(font_size, stroke_pct):
+    """Outline width in pixels, as a percent of the TEXT size.
+
+    Percent of the text, not of the frame and not an absolute pixel count, for
+    the same reason font_px() exists: the one number has to mean the same thing
+    at 480p and at 4K. Tying it to the text rather than the frame is the stronger
+    form -- it also survives the size slider, so an outline chosen at 10.7 % still
+    looks like the same outline at 5 %, instead of swallowing the letters.
+
+    ⚠️ What a given width LOOKS like is not settled. Adobe's text stroke is
+    centred on the glyph outline, so with the fill painted on top only half the
+    width shows; the panel's range is deliberately wide and the preview clip --
+    a real clip Premiere renders -- is what answers it.
+    """
+    return max(1, int(round(font_size * stroke_pct / 100.0)))
+
+
 def restyle(src_mogrt, out_mogrt, duration=None, fps=29.97002997, text=None,
             font=None, font_size=None, position=None, scale=None,
-            frame_size=None, box_scale=None, inner_position=None):
+            frame_size=None, box_scale=None, inner_position=None,
+            stroke=None, stroke_width=None, stroke_color=None,
+            fill_over_stroke=None, allow_invisible_stroke=False):
     """Write a .mogrt with everything applied in ONE pass.
 
     duration    seconds; frame-floor compensated  -> definition.json
@@ -610,6 +745,22 @@ def restyle(src_mogrt, out_mogrt, duration=None, fps=29.97002997, text=None,
                 ⛔ REQUIRES font_size alongside it; alone it renders invisible.
     font_size   points, replaces mFontSize                             -> blob
     box_scale   multiply the text box mWidth/mHeight                   -> blob
+    stroke      True/False, the outline on or off -> blob (mStrokeVisible)
+                ⛔ REQUIRES stroke_width when True: every template ships
+                mStrokeWidth 1, a hairline that is invisible at caption sizes.
+    stroke_width  outline width in the template's own comp pixels      -> blob
+    stroke_color  packed 0xRRGGBB. ⛔ Required when turning the stroke ON,
+                because every shipped template's stroke is ALREADY the same
+                white as its fill -- see the guard below.
+    fill_over_stroke  True paints the fill on top, so only the outer half of the
+                stroke shows; False (every template's stock) paints the stroke
+                over the fill, where half the width eats into the letterform.
+    allow_invisible_stroke  ⛔ DIAGNOSTIC ONLY. Bakes a stroke the same colour as
+                the fill, which is the bug the guard below exists to refuse. It
+                is here so the style matrix can BUILD its known-bad cell: a
+                harness that cannot produce the failure it detects has not been
+                shown to detect it (01_traps.md SS10). Nothing on the run path
+                may pass it, and check_style_mogrt.py asserts that.
     position    (x, y) normalized, (0.5, 0.5) is centre     -> prgraphic XML
     scale       percent, 100 is native                      -> prgraphic XML
     inner_position  (x, y) offset of the template's OWN text layer, 0,0 = no
@@ -635,7 +786,7 @@ def restyle(src_mogrt, out_mogrt, duration=None, fps=29.97002997, text=None,
     # WHICH param moved rather than merely that something did.
     report = {"blobs": 0, "position": None, "scale": None, "framesize": 0,
               "text": 0, "duration": [], "inner_position": None,
-              "byte_identical": False}
+              "stroke": None, "stroke_width": None, "byte_identical": False}
 
     # ⛔ MEASURED 2026-09-14, landscape matrix v7: writing mFontName WITHOUT also
     # writing mFontSize renders an INVISIBLE caption. Cell 6 (font + 116 px) drew
@@ -650,7 +801,47 @@ def restyle(src_mogrt, out_mogrt, duration=None, fps=29.97002997, text=None,
             "writing font without font_size renders an invisible caption "
             "(measured, 01_traps.md SS30). Pass font_size as well.")
 
-    wants_blob = any(v is not None for v in (font, font_size, box_scale))
+    # ⛔ The stroke's two invisibility traps, refused rather than shipped. Both
+    # are the same shape as the font/font_size one above: the write succeeds, the
+    # value reads back, and nothing appears on screen.
+    #
+    #   1. WIDTH. Every shipped template carries mStrokeWidth 1. One pixel of
+    #      outline on 205 px text is not a caption outline, it is a rounding
+    #      error -- so `stroke=True` alone would look exactly like a dead toggle.
+    #   2. COLOUR. Every shipped template carries mStrokeColor WHITE and
+    #      mFillColor WHITE. Turning the stroke on without changing the colour
+    #      draws a white outline around white text. The check is against the
+    #      EFFECTIVE fill rather than a hardcoded white, so it also catches a
+    #      custom template with a black fill and a black stroke.
+    if stroke and stroke_width is None:
+        raise StyleError(
+            "turning the stroke on without stroke_width leaves the template's "
+            "1 px hairline, which is invisible at caption sizes. Pass "
+            "stroke_width as well.")
+    if stroke and stroke_width is not None and stroke_width <= 0:
+        raise StyleError("stroke_width must be positive, got %r" % (stroke_width,))
+
+    # Every character-style write this call is making, as one list, IN THE ORDER
+    # IT MUST HAPPEN: colour and width before visibility, so the invisible-stroke
+    # guard below sees the state the caption will really render in.
+    #
+    # 🔻 A list rather than six `if x is not None` branches, because the refusal
+    # after the writes has to cover ALL of them uniformly. Six branches meant six
+    # chances to add a field and forget to check whether it landed -- and the one
+    # this project shipped was exactly that.
+    writes = [(key, value) for key, value in (
+        ("mFontName", font),
+        ("mFontSize", font_size),
+        ("mStrokeColor", None if stroke_color is None else int(stroke_color)),
+        ("mStrokeWidth", stroke_width),
+        ("mFillOverStroke",
+         None if fill_over_stroke is None else bool(fill_over_stroke)),
+        ("mStrokeVisible", None if stroke is None else bool(stroke)),
+    ) if value is not None]
+
+    touched_stroke = any(v is not None for v in (stroke, stroke_width,
+                                                 stroke_color, fill_over_stroke))
+    wants_blob = bool(writes) or box_scale is not None
     wants_xml = (wants_blob or position is not None or scale is not None
                  or inner_position is not None)
     wants_def = any(v is not None for v in (frame_size, duration, text))
@@ -680,19 +871,61 @@ def restyle(src_mogrt, out_mogrt, duration=None, fps=29.97002997, text=None,
             xml = _gunzip(iraw)
 
             if wants_blob:
+                landed = dict((key, 0) for key, _v in writes)
+                applied = []
+
                 def mutate(doc):
-                    if font is not None:
-                        _sheet_set(doc, "mFontName", font)
-                    if font_size is not None:
-                        _sheet_set(doc, "mFontSize", font_size)
+                    for key, value in writes:
+                        if _style_set(doc, key, value):
+                            landed[key] += 1
                     if box_scale is not None:
                         tp = doc["mTextParam"]
                         for k in ("mWidth", "mHeight"):
                             if isinstance(tp.get(k), (int, float)):
                                 tp[k] = int(round(tp[k] * box_scale))
+                    # ⚠️ Gated on THIS call having touched the stroke. Without
+                    # the gate, a custom template that already carries an
+                    # invisible stroke would make every unrelated size write
+                    # raise -- a guard that fires on a condition the caller did
+                    # not create is a guard that gets switched off.
+                    if (touched_stroke and not allow_invisible_stroke
+                            and _style_get(doc, "mStrokeVisible")):
+                        sc = _style_get(doc, "mStrokeColor")
+                        fc = _style_get(doc, "mFillColor")
+                        if sc is not None and sc == fc:
+                            raise StyleError(
+                                "the outline is the same colour as the text "
+                                "fill (0x%06X), so it would not read as an "
+                                "outline at all -- it would just thicken the "
+                                "letters. Pass a stroke_color that differs "
+                                "from the fill." % sc)
+                    # EVIDENCE: what the document HOLDS once the writes are in,
+                    # read back through the same accessor the renderer's copy
+                    # would be read through. See report["stroke"] below.
+                    applied.append((_style_get(doc, "mStrokeVisible"),
+                                    _style_get(doc, "mStrokeWidth")))
+
                 xml, seen, report["blobs"] = _map_source_text(xml, mutate)
                 if not seen:
                     raise StyleError("%s has no text style sheet" % src_mogrt)
+
+                # 🔑 THE HONESTY RULE, AND IT APPLIES TO EVERY FIELD.
+                # `_sheet_set` returns False and writes NOTHING when the key is
+                # absent, so a template whose sheet omits mStrokeWidth used to
+                # come back reporting a 16 px outline it never received. That is
+                # SS1's bug -- a write that does not throw, reporting success --
+                # and it was never stroke-specific: font and font_size could
+                # vanish the same way and nothing checked. Refusing here covers
+                # all of them at once, which is the point of driving the writes
+                # off one list instead of six hand-written branches.
+                missing = sorted(key for key, n in landed.items() if not n)
+                if missing:
+                    raise StyleError(
+                        "%s has no %s in its style sheet, so that write landed "
+                        "nowhere and the caption would render unchanged"
+                        % (src_mogrt, ", ".join(missing)))
+                if touched_stroke and applied:
+                    report["stroke"], report["stroke_width"] = applied[0]
 
             if position is not None:
                 xml, report["position"] = patch_transform(

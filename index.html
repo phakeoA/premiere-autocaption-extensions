@@ -40,10 +40,19 @@
 
   /* Label-left / control-right is Adobe's own form rhythm. Stacks when docked
      narrow so nothing overflows sideways. */
-  .field { display: grid; grid-template-columns: 68px 1fr; gap: 5px 8px;
+  /* ⛔ `grid-gap` FIRST, then `gap`. CEP 9 is Chromium 61: it understands
+     grid-gap (Chrome 57) and ignores the `gap` alias (Chrome 66) -- so a rule
+     written only as `gap` lays this panel out with NO gutters at all inside
+     Premiere, while looking perfect in any modern browser it is previewed in.
+     Same class of mistake as `windowsHide` on Node 8.6 (01_traps.md 35): a
+     property silently dropped by the old runtime that actually ships. */
+  .field { display: grid; grid-template-columns: 68px 1fr;
+           grid-gap: 5px 8px; gap: 5px 8px;
            align-items: center; margin-bottom: 5px; }
   .field > label { color: var(--label); }
-  @media (max-width: 235px) { .field { grid-template-columns: 1fr; gap: 2px; } }
+  @media (max-width: 235px) {
+    .field { grid-template-columns: 1fr; grid-gap: 2px; gap: 2px; }
+  }
 
   select, button, input {
     width: 100%; min-width: 0; padding: 4px 6px;
@@ -51,8 +60,18 @@
     background: var(--raised); border: 1px solid var(--edge); border-radius: 2px;
   }
   select:hover, button:hover:not(:disabled) { background: #424242; }
-  select:focus-visible, button:focus-visible,
-  input[type=range]:focus-visible {
+  /* ⛔ `:focus` as well as `:focus-visible`, and the plain one FIRST so the
+     newer rule wins where it exists. `:focus-visible` is Chrome 86; CEP 9 is
+     Chromium 61, so on the runtime this panel actually ships to, a
+     focus-visible-only rule means NO control has a focus ring -- including the
+     checkbox and the revert buttons, which are -webkit-appearance:none and have
+     no native indicator to fall back on. The cost of the plain rule on a modern
+     browser is a ring after a mouse click; the cost of omitting it in Premiere
+     is a panel that cannot be used from the keyboard. */
+  select:focus, button:focus, input:focus {
+    outline: 1px solid var(--accent); outline-offset: 1px;
+  }
+  select:focus-visible, button:focus-visible, input:focus-visible {
     outline: 1px solid var(--accent); outline-offset: 1px;
   }
   button { cursor: pointer; }
@@ -62,9 +81,13 @@
      no track fill, no glow, no rounded pill. Contrast is MEASURED, not asserted:
      the groove is a non-text control, so the 3:1 bar applies and #1e1e1e on
      --raised clears it; the handle uses --text at 9.55:1 on --bg. */
-  .slider { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  /* ⛔ MARGINS, not flex `gap` -- Chrome 84, so absent on CEP 9's Chromium 61
+     and the row would run together inside Premiere. The grid above can use
+     grid-gap as a fallback; flexbox has no equivalent, so spacing is a margin. */
+  .slider { display: flex; align-items: center; min-width: 0; }
+  .slider > * + * { margin-left: 5px; }
   .slider input[type=range] {
-    flex: 1; min-width: 0; padding: 0; margin: 0;
+    flex: 1; min-width: 24px; padding: 0; margin: 0;
     background: none; border: 0; height: 14px;
     -webkit-appearance: none; appearance: none;
   }
@@ -79,16 +102,76 @@
   }
   .slider input[type=range]:hover::-webkit-slider-thumb { background: var(--text); }
   .slider input[type=range]:disabled::-webkit-slider-thumb { background: #6a6a6a; }
-  .slider output { flex: 0 0 52px; text-align: right; color: var(--label);
-    font-variant-numeric: tabular-nums; }
-  /* A trim sitting at its stock value writes NOTHING to the template, and that
-     difference matters enough to show: the readout says "stock", not "0.500". */
+  /* The readout is now a TYPEABLE number, not an <output>. A slider alone
+     cannot hit 10.7 on a 90 px track inside a docked panel, and the values here
+     are ones you want to set exactly and repeat between projects.
+     ⚠️ What that costs: the word "stock"/"off" that used to sit here and say
+     "this control sends NOTHING". The word is gone but the meaning is not --
+     at its default the number goes dim and italic and its revert button greys
+     out, and the title spells it out. Traded deliberately, not overlooked. */
+  .slider input[type=number] {
+    flex: 0 0 48px; width: 48px; padding: 2px 3px;
+    text-align: right; font-variant-numeric: tabular-nums;
+  }
+  /* No spinners. They appear on hover, so they would eat ~14px of a 48px field
+     exactly when the pointer is there to type in it -- and Premiere's own
+     numeric fields are scrub-and-type, never stepper arrows. The keyboard's
+     up/down arrows still step the value; only the drawn buttons are gone. */
+  .slider input[type=number]::-webkit-inner-spin-button,
+  .slider input[type=number]::-webkit-outer-spin-button {
+    -webkit-appearance: none; margin: 0;
+  }
+  .slider input[type=number].stock, .slider input[type=number].off {
+    color: var(--hint); font-style: italic;
+  }
+  .slider input[type=number]:disabled { color: #8a8a8a; }
+  /* The revert button. A glyph, not a word: at 250 px the row has no space for
+     one, and U+21BB is in every Windows UI font this panel can meet. */
+  .slider .revert {
+    flex: 0 0 auto; width: 19px; padding: 2px 0;
+    line-height: 1; text-align: center; color: var(--label);
+  }
+  .slider .revert:disabled { color: #6a6a6a; background: var(--raised); }
   /* --hint, measured 5.03:1. #7a7a7a was tried and is 3.29:1: below the 4.5
      text bar, so the de-emphasis comes from italics, not from dimming. */
-  .slider output.stock { color: var(--hint); font-style: italic; }
 
-  .rowend { display: flex; gap: 5px; margin-top: 7px; }
+  /* Checkbox. Drawn by hand rather than tinted: `accent-color` is Chrome 93 and
+     CEP 9 ships a far older Chromium, so it would be an unread property -- the
+     same shape of mistake as `windowsHide` on Node 8.6 (01_traps.md 35).
+     ⛔ The generic `input` rule above sets width:100%, which stretches a
+     checkbox across the whole row. This resets it.
+     Unchecked, the box is Premiere's sunken well, which carries the same
+     accepted contrast deviation as the slider groove; the CHECKED state is what
+     has to be unmistakable, and it is -- a blue face inside an --accent rim at
+     4.22:1, which is the same way the primary button earns its boundary. */
+  .check { display: flex; align-items: center; min-width: 0; }
+  .check > * + * { margin-left: 6px; }
+  .check input[type=checkbox] {
+    -webkit-appearance: none; appearance: none;
+    flex: 0 0 auto; width: 13px; height: 13px; margin: 0; padding: 0;
+    position: relative; cursor: pointer;
+    background: var(--sunken); border: 1px solid var(--edge); border-radius: 2px;
+  }
+  .check input[type=checkbox]:checked {
+    background: var(--accent-btn); border-color: var(--accent);
+  }
+  /* The tick is two borders of a rotated box: no font, no SVG, no asset. */
+  .check input[type=checkbox]:checked::after {
+    content: ''; position: absolute; left: 3px; top: 0;
+    width: 4px; height: 8px;
+    border: solid #fff; border-width: 0 2px 2px 0;
+    transform: rotate(40deg);
+  }
+  .check input[type=checkbox]:focus-visible {
+    outline: 1px solid var(--accent); outline-offset: 1px;
+  }
+  .check input[type=checkbox]:disabled { background: var(--raised); cursor: default; }
+  .check > label { color: var(--label); cursor: pointer; min-width: 0; }
+  .check input[type=checkbox]:disabled + label { color: #8a8a8a; cursor: default; }
+
+  .rowend { display: flex; margin-top: 7px; }
   .rowend button { flex: 1; }
+  .rowend > button + button { margin-left: 5px; }
 
 
   #go {
@@ -174,9 +257,37 @@
   <div class="field">
     <label for="size">Size</label>
     <div class="slider">
-      <input type="range" id="size" min="4" max="13" step="0.1" value="10.7"
-             aria-describedby="sizeOut">
-      <output id="sizeOut" for="size">10.7%</output>
+      <input type="range" id="size" min="4" max="13" step="0.1" value="10.7">
+      <input type="number" id="sizeNum" min="4" max="13" step="0.1" value="10.7"
+             aria-label="Size, percent of frame height">
+      <button class="revert" id="sizeReset" disabled title="Back to 10.7%, the size picked from the style matrix">&#8635;</button>
+    </div>
+  </div>
+
+  <!-- OUTLINE. The one style field the panel writes in BOTH states: a checkbox
+       reports the state of the thing it names, so unticking it turns an outline
+       off rather than merely declining to add one (js/main.js, resolve_style).
+       ⚠️ The colour is baked BLACK and is not a control here. Every shipped
+       template's stroke is already the same WHITE as its fill, so a toggle that
+       flipped visibility alone would be invisible by construction. Colour is
+       phase 2 (03_decisions.md 21), with fill.
+       The width is a percent of the TEXT size, not the frame and not pixels, so
+       it holds its proportion when the size slider moves. -->
+  <div class="field">
+    <label for="stroke">Outline</label>
+    <div class="check"
+         title="Draws a black outline around every caption, which is what keeps text readable over bright or busy footage. The colour is fixed at black for now: every template Adobe ships already has a WHITE outline switched off behind the same white text, so a toggle that only flipped it on would be invisible.">
+      <input type="checkbox" id="stroke">
+      <label for="stroke">Add a black outline</label>
+    </div>
+  </div>
+  <div class="field">
+    <label for="strokew">Thickness</label>
+    <div class="slider">
+      <input type="range" id="strokew" min="1" max="20" step="0.5" value="8" disabled>
+      <input type="number" id="strokewNum" class="off" min="1" max="20" step="0.5" value="8"
+             disabled aria-label="Outline thickness, percent of the text size">
+      <button class="revert" id="strokewReset" disabled title="Back to 8%, a medium outline">&#8635;</button>
     </div>
   </div>
 
@@ -187,17 +298,19 @@
   <div class="field">
     <label for="posy">Vertical</label>
     <div class="slider">
-      <input type="range" id="posy" min="0.35" max="0.62" step="0.005" value="0.5"
-             aria-describedby="posyOut">
-      <output id="posyOut" for="posy">stock</output>
+      <input type="range" id="posy" min="0.35" max="0.62" step="0.005" value="0.5">
+      <input type="number" id="posyNum" class="stock" min="0.35" max="0.62" step="0.005" value="0.5"
+             aria-label="Vertical position, 0.5 is the template's own">
+      <button class="revert" id="posyReset" disabled title="Back to the template's own vertical position, which writes nothing at all">&#8635;</button>
     </div>
   </div>
   <div class="field">
     <label for="posx">Horizontal</label>
     <div class="slider">
-      <input type="range" id="posx" min="0.35" max="0.65" step="0.005" value="0.5"
-             aria-describedby="posxOut">
-      <output id="posxOut" for="posx">stock</output>
+      <input type="range" id="posx" min="0.35" max="0.65" step="0.005" value="0.5">
+      <input type="number" id="posxNum" class="stock" min="0.35" max="0.65" step="0.005" value="0.5"
+             aria-label="Horizontal position, 0.5 is the template's own">
+      <button class="revert" id="posxReset" disabled title="Back to the template's own horizontal position, which writes nothing at all">&#8635;</button>
     </div>
   </div>
 
@@ -206,7 +319,7 @@
     <button id="preview" title="Places one caption at the playhead on the chosen track, at the current size and position. Premiere renders it, so it cannot misrepresent what Generate will produce. Moving a slider re-places it.">Preview at playhead</button>
     <button id="reset" title="Return size and position to the template's own values.">Reset</button>
   </div>
-  <button id="bisect" title="Places 9 captions on the chosen track, one every 3 seconds, each adding exactly one variable. Scrub them: the first one that misbehaves names the cause. The cell at 21s must be invisible.">Diagnostics: place style matrix</button>
+  <button id="bisect" title="Places 9 captions on the chosen track, one every 3 seconds, each adding exactly one variable. Scrub them: the first one that misbehaves names the cause. With the outline on, it places the outline strip instead - widths and both draw orders. The cell at 21s is the deliberately-broken one; the log says what it should look like.">Diagnostics: place style matrix</button>
   <div id="bar"><div id="fill"></div></div>
   <div id="status"></div>
   <div class="hint" id="hint"></div>

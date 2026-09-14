@@ -59,6 +59,11 @@ def main():
     ap.add_argument("--fps", type=float, default=29.97002997)
     ap.add_argument("--font", default=None)
     ap.add_argument("--size-pct", type=float, default=10.7, dest="size_pct")
+    # Same contract as run_job.py, deliberately: the preview is only worth having
+    # while it is baked from the same arguments the real run will use.
+    ap.add_argument("--stroke", choices=("on", "off"), default="off")
+    ap.add_argument("--stroke-pct", type=float,
+                    default=run_job.DEFAULT_STROKE_PCT, dest="stroke_pct")
     ap.add_argument("--x", type=float, default=None)
     ap.add_argument("--y", type=float, default=None)
     ap.add_argument("--height", type=int, default=1920)
@@ -67,7 +72,9 @@ def main():
     if not os.path.isdir(a.workdir):
         os.makedirs(a.workdir)
 
-    style, budget = run_job.resolve_style(a.template, a.height, a.font, a.size_pct)
+    style, budget = run_job.resolve_style(a.template, a.height, a.font,
+                                          a.size_pct, a.stroke == "on",
+                                          a.stroke_pct)
     # Same rule as the real run: either axis writes, the other centres. Both at
     # stock means the panel sent nothing and the template keeps its own position.
     position = None
@@ -76,8 +83,8 @@ def main():
 
     text = sample_text(budget)
     out = os.path.join(a.workdir, "preview.mogrt")
-    style_mogrt.restyle(a.template, out, duration=a.seconds, fps=a.fps,
-                        text=text, position=position, **style)
+    report = style_mogrt.restyle(a.template, out, duration=a.seconds, fps=a.fps,
+                                 text=text, position=position, **style)
 
     manifest = os.path.join(a.workdir, "manifest.json")
     with open(manifest, "w", encoding="utf-8") as fh:
@@ -89,6 +96,12 @@ def main():
         "manifest": manifest,
         "text": text,
         "font_size": style.get("font_size", "template default"),
+        # 🔑 From restyle's REPORT, which is read back out of the baked file --
+        # not from `style`, which is only what we asked for. The first version
+        # read the request under a comment claiming it read the bake, which is
+        # this project's signature bug wearing its own warning label.
+        "stroke": ("%s px" % report["stroke_width"]) if report.get("stroke")
+                  else "off",
         "fits": budget.describe() if budget else "font not measured",
     }))
     return 0

@@ -170,7 +170,103 @@ def cells_features(height, font_ps):
     ]
 
 
-CELL_SETS = {"ladder": cells, "features": cells_features}
+def cells_stroke(height, font_ps):
+    """THE OUTLINE, which has NEVER been rendered by this project.
+
+    Three things are unknown at once, and a single "it looks wrong" cannot tell
+    them apart -- which is exactly the situation a matrix exists for:
+
+      1. Does a baked mStrokeVisible render AT ALL? Font and font size do
+         (v2/v7), and the stroke sits in the same blob, but "the same blob" is
+         a reason to expect it, not a measurement of it.
+      2. What does a WIDTH look like? Adobe's stroke is centred on the glyph
+         outline, so the visible outline may be half what is written. The
+         panel's range was chosen wide on purpose and this is what narrows it.
+      3. Which DRAW ORDER is right? Every template ships mFillOverStroke false
+         -- the stroke painted OVER the fill, where half its width eats inward.
+         The panel flips it to true with the outline. Cells 5 and 6 are that
+         choice, side by side, at one width.
+
+    ⚠️ HOW TO READ IT -- the cells are NOT all against cell 0.
+    Cell 0 is "no outline", so every other cell differs from it by four fields at
+    once (visible, width, colour, draw order). That is correct and is not a
+    cumulative-cell bug: cell 0 answers only "did anything change at all". The
+    LADDER cells 1-4 are read against EACH OTHER, holding colour and draw order
+    constant and varying width alone.
+    🔻 Cell 5 bakes byte-identically to cell 3, on purpose. It is cell 6's
+    neighbour, so the draw-order question is answered by scrubbing 15 s against
+    18 s rather than by remembering what a clip nine seconds earlier looked like.
+
+    THE TWO CALIBRATION CELLS, AND WHY THERE ARE TWO
+
+    ⛔ Cell 8 is the project's usual known-bad: pushed far below the frame, it
+    MUST be invisible. Absolute, not comparative -- if it renders, placement
+    itself is broken and nothing else in the strip means anything.
+
+    ⛔ Cell 7 asks a question cell 8 cannot: **does a baked outline reach the
+    renderer at all?** It writes a WHITE outline on the WHITE fill every template
+    ships -- the naive "just flip mStrokeVisible" toggle -- so:
+
+        identical to cell 0   -> the outline write is INERT. Cells 1-6 are void.
+        heavier, no dark rim  -> the write LANDS; only the colour made it useless.
+
+    🔻 An earlier version of this cell told the reader the opposite -- that it
+    "must look identical to cell 0" -- and that instruction was backwards in the
+    most damaging possible way: it declared the strip calibrated in exactly the
+    case where nothing works, and told the reader to discard the strip in the
+    case where everything does. The error came from writing "invisible by
+    construction" in the notes and then trusting the phrase instead of the
+    mechanism. **A white stroke on white text is not invisible.** The stroke is
+    centred on the glyph outline, so it dilates the letters by half its width; in
+    white, on white, that is not a missing outline but FATTER TEXT. The two
+    invisibilities SS41 records are not the same thing, and only the 1 px hairline
+    one is literally invisible.
+
+    ⚠️ restyle() REFUSES that combination, so this cell -- and only this cell --
+    passes `allow_invisible_stroke`. A harness that cannot build the failure it
+    exists to detect has not been shown to detect it (01_traps.md SS10).
+
+    🔻 Every cell's text is kept SHORT and the same length for the pair that has
+    to be compared. At 205 px the box holds ~11 characters (SS34) and overflow is
+    a silent word-wrap, so a longer label on one cell of a pair changes its line
+    count for a reason that has nothing to do with the outline.
+    """
+    px = style_mogrt.font_px(height, 10.7)
+    base = {"font": font_ps, "font_size": px}     # font REQUIRES font_size (SS30)
+    on = dict(base, stroke=True, stroke_color=0x000000, fill_over_stroke=True)
+
+    def w(pct):
+        return style_mogrt.stroke_px(px, pct)
+
+    return [
+        # Cells 0 and 7 are the compared pair, so their text matches in length.
+        ("0 CONTROL, no outline", dict(base, text="0 NO LINE")),
+        ("1 outline  2%%  %d px" % w(2), dict(on, text="1 AT 2%",
+                                              stroke_width=w(2))),
+        ("2 outline  5%%  %d px" % w(5), dict(on, text="2 AT 5%",
+                                              stroke_width=w(5))),
+        ("3 outline  8%%  %d px" % w(8), dict(on, text="3 AT 8%",
+                                              stroke_width=w(8))),
+        ("4 outline 20%%  %d px" % w(20), dict(on, text="4 AT 20%",
+                                               stroke_width=w(20))),
+        ("5 %d px, FILL over outline" % w(8), dict(on, text="5 FILL TOP",
+                                                   stroke_width=w(8))),
+        ("6 %d px, OUTLINE over fill" % w(8),
+         dict(base, text="6 LINE TOP", stroke=True, stroke_color=0x000000,
+              stroke_width=w(8), fill_over_stroke=False)),
+        # ⛔ NOT fill_over_stroke. At the fill's own colour the draw order cannot
+        # change a pixel, so writing it would add a second varying field to a
+        # CALIBRATION cell for no observable gain -- and a calibration that
+        # varies two things is the thing calibration exists to rule out.
+        ("7 CALIBRATION: white on white, %d px -- must NOT match cell 0" % w(8),
+         dict(base, text="7 NO LINE", stroke=True, stroke_width=w(8),
+              allow_invisible_stroke=True)),
+        ("8 CALIBRATION: off frame -- MUST be invisible",
+         dict(base, text="8 INVISIBLE", position=(0.5, 3.0))),
+    ]
+
+
+CELL_SETS = {"ladder": cells, "features": cells_features, "stroke": cells_stroke}
 
 
 def build(template, workdir, width, height, fps, font_name=None, size_pct=5.0,
@@ -205,6 +301,8 @@ def build(template, workdir, width, height, fps, font_name=None, size_pct=5.0,
             "at": "%.0fs" % (i * SPACING),
             "blob_rewritten": bool(report["blobs"]),
             "position_oid": report["position"],
+            "stroke": report["stroke"],
+            "stroke_width": report["stroke_width"],
             "byte_identical": report["byte_identical"],
         })
 
