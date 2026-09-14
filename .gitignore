@@ -1,0 +1,37 @@
+# ---- Local engineering notes -------------------------------------------------
+# Kept on disk, never published. These are working notes, not documentation.
+memory/
+memory.md
+memory.md.bak
+CLAUDE.md
+.claude/
+
+# ---- Heavy local state -------------------------------------------------------
+# The venv (~2.3 GB) and the speech model (~3 GB) are rebuilt by the setup steps
+# in README.md, not carried in git.
+.venv/
+venv/
+models/
+temp/
+
+# ---- Python ------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# ---- Run outputs -------------------------------------------------------------
+# Generated captions and intermediates. Real runs write these to a temp workdir
+# outside the repo, but a manual CLI run drops them next to the input.
+*.srt
+*.words.json
+*.wav
+autocaption_*/
+
+# ---- Editors / OS ------------------------------------------------------------
+.vscode/
+.idea/
+*.bak
+*.log
+Thumbs.db
+desktop.ini
+.DS_Store

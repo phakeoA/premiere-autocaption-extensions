@@ -1,0 +1,12 @@
+# Normalise line endings so the repo stays LF regardless of who clones it.
+* text=auto eol=lf
+
+# ExtendScript and CEP assets are plain text.
+*.jsx  text
+*.epr  text
+
+# Never touched by the line-ending filter.
+*.png  binary
+*.mogrt binary
+*.mov  binary
+*.wav  binary

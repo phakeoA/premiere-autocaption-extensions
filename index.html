@@ -1,0 +1,174 @@
+<meta charset="utf-8">
+<title>AutoCaption</title>
+<style>
+  /* Native Premiere look, deliberately: this panel docks beside Adobe's own and
+     should read as part of the app, not as an add-on. Dial ENERGY 1 / RHYTHM 1 /
+     MOTION 1. Greys and the one selection blue are Premiere's; no gradients, no
+     glow, no rounding beyond Adobe's 2px.
+     Every contrast ratio below is measured, not estimated. White on Premiere's
+     brighter blue is only 3.36:1, so the button uses a darker blue and the bright
+     one is kept for focus rings, where the 3:1 non-text bar applies. */
+  :root {
+    --bg:      #2b2b2b;
+    --raised:  #383838;
+    --sunken:  #1e1e1e;
+    --edge:    #1a1a1a;
+    --rule:    #444;
+    --text:    #d4d4d4;       /* 9.55:1 on --bg */
+    --label:   #a0a0a0;       /* 5.41:1 on --bg */
+    --hint:    #9a9a9a;       /* 5.01:1 on --bg */
+    --accent:  #4d90d4;       /* focus ring: 4.22:1 on --bg, non-text needs 3:1 */
+    --accent-btn:   #2f6cab;  /* 5.45:1 with white */
+    --accent-hover: #377ab8;  /* 4.53:1 with white */
+    --ok:      #7fb069;
+    --bad:     #d96c6c;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 9px;
+    background: var(--bg); color: var(--text);
+    font: 11px/1.5 "Adobe Clean", "Segoe UI", system-ui, sans-serif;
+    -webkit-user-select: none; user-select: none;
+  }
+  h1 {
+    margin: 0 0 9px; padding-bottom: 7px;
+    border-bottom: 1px solid var(--rule);
+    font-size: 10px; font-weight: 700; letter-spacing: .06em;
+    text-transform: uppercase; color: var(--label);
+  }
+
+  /* Label-left / control-right is Adobe's own form rhythm. Stacks when docked
+     narrow so nothing overflows sideways. */
+  .field { display: grid; grid-template-columns: 68px 1fr; gap: 5px 8px;
+           align-items: center; margin-bottom: 5px; }
+  .field > label { color: var(--label); }
+  @media (max-width: 235px) { .field { grid-template-columns: 1fr; gap: 2px; } }
+
+  select, button, input {
+    width: 100%; min-width: 0; padding: 4px 6px;
+    font: inherit; color: var(--text);
+    background: var(--raised); border: 1px solid var(--edge); border-radius: 2px;
+  }
+  select:hover, button:hover:not(:disabled) { background: #424242; }
+  select:focus-visible, button:focus-visible,
+  input[type=range]:focus-visible {
+    outline: 1px solid var(--accent); outline-offset: 1px;
+  }
+  button { cursor: pointer; }
+  button:disabled { color: #8a8a8a; cursor: default; }
+
+  .slider { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .slider input[type=range] { flex: 1; min-width: 0; padding: 0; margin: 0;
+    background: none; border: 0; height: 14px; }
+  .slider output { flex: 0 0 48px; text-align: right; color: var(--label);
+    font-variant-numeric: tabular-nums; }
+
+  /* The preview is the point of this panel: it is drawn by the SAME renderer
+     that draws the real captions, so it is not a mock. Give it room. */
+  #previewWrap {
+    margin: 9px 0; padding: 7px;
+    background: var(--sunken); border: 1px solid var(--edge); border-radius: 2px;
+    text-align: center;
+  }
+  #preview { display: block; margin: 0 auto; max-width: 100%; height: auto;
+             border: 1px solid var(--edge); }
+  #previewNote { margin-top: 5px; color: var(--hint); font-size: 10px; }
+  #previewWrap.stale #preview { opacity: .45; }
+
+  #go {
+    margin-top: 2px; padding: 7px; font-weight: 600;
+    background: var(--accent-btn); border-color: #24547f; color: #fff;
+  }
+  #go:hover:not(:disabled) { background: var(--accent-hover); }
+  #go:disabled { background: #3a3a3a; border-color: var(--edge); color: #8a8a8a; }
+
+  #bar { height: 3px; margin-top: 8px; background: var(--sunken);
+         border: 1px solid var(--edge); display: none; }
+  #bar.on { display: block; }
+  #fill { height: 100%; width: 0; background: var(--accent-btn); }
+
+  #status { margin-top: 7px; min-height: 15px; color: var(--label); }
+  #status.err { color: var(--bad); }
+  #status.ok  { color: var(--ok); }
+
+  #log {
+    margin-top: 7px; padding: 6px; height: 96px; overflow: auto;
+    background: var(--sunken); border: 1px solid var(--edge);
+    font: 10px/1.5 Consolas, monospace; color: #9a9a9a;
+    white-space: pre-wrap; word-break: break-word;
+    -webkit-user-select: text; user-select: text;
+  }
+  #log .bad { color: var(--bad); }
+  #log .good { color: var(--ok); }
+
+  .hint { margin-top: 6px; color: var(--hint); }
+  [hidden] { display: none !important; }
+</style>
+
+<h1>AutoCaption</h1>
+
+<!-- Blocked state: names the cause and the one action that clears it. -->
+<div id="blocked" hidden>
+  <p id="blockedWhy">Checking Premiere&hellip;</p>
+  <button id="recheck">Check again</button>
+</div>
+
+<div id="form" hidden>
+  <div class="field">
+    <label for="source">Source</label>
+    <select id="source">
+      <option value="sequence">Active sequence</option>
+      <option value="selection">Selected clip</option>
+    </select>
+  </div>
+  <div class="field">
+    <label for="track">Track</label>
+    <select id="track"></select>
+  </div>
+  <div class="field">
+    <label for="mode">Chunking</label>
+    <select id="mode">
+      <option value="phrase" selected>Phrase, 2 to 4 words</option>
+      <option value="word">One word at a time</option>
+      <option value="line">Full line</option>
+    </select>
+  </div>
+  <div class="field">
+    <label for="case">Case</label>
+    <select id="case">
+      <option value="upper" selected>UPPERCASE</option>
+      <option value="sentence">Sentence case</option>
+      <option value="asis">As transcribed</option>
+    </select>
+  </div>
+  <div class="field">
+    <label for="template">Template</label>
+    <select id="template"></select>
+  </div>
+  <div class="field">
+    <label for="font">Font</label>
+    <select id="font"><option value="">Loading fonts&hellip;</option></select>
+  </div>
+
+  <!-- Hidden on the editable-layer path. The preview was truthful only while we
+       rendered the captions ourselves; Premiere now draws them from its own
+       template, so a PIL preview would be a picture of a DIFFERENT renderer.
+       Restore it if the overlay path ever comes back. -->
+  <div id="previewWrap" hidden>
+    <!-- No width/height here: they are set from the render, because a
+         hardcoded size letterboxes or stretches every aspect ratio but one. -->
+    <img id="preview" alt="Caption preview">
+    <div id="previewNote">Preview</div>
+  </div>
+
+  <button id="go">Generate captions</button>
+  <button id="bisect" title="Places 4 clips on the chosen track, each adding one variable. Scrub them and see which is the first to render invisible.">Diagnostics: place 4 test clips</button>
+  <div id="bar"><div id="fill"></div></div>
+  <div id="status"></div>
+  <div class="hint" id="hint"></div>
+</div>
+
+<div id="log">Starting&hellip;</div>
+
+<script src="js/main.js"></script>

@@ -1,0 +1,27 @@
+# AutoCaption Python dependencies.
+#
+#   uv venv --python 3.12
+#   uv pip install --python .venv/Scripts/python.exe -r requirements.txt
+#
+# The panel launches .venv/Scripts/python.exe directly, so the venv must live at
+# .venv inside the extension folder.
+
+# Speech recognition. Pulls ctranslate2, tokenizers, huggingface-hub, av, onnxruntime.
+faster-whisper==1.2.1
+
+# Model download (tools/fetch_model.py). Comes in with faster-whisper; pinned
+# because the download script is called on its own.
+huggingface-hub==1.31.0
+
+# Only used by tools/render_captions.py, the dormant burned-in overlay path.
+# Safe to drop if you never enable that path.
+pillow==12.3.0
+
+# --- NVIDIA GPU only ----------------------------------------------------------
+# ctranslate2 loads cuBLAS and cuDNN from inside the venv; tools/transcribe.py
+# registers their bin/ directories at import time, because on Windows Python 3.8+
+# PATH is not searched for an extension module's dependent DLLs.
+#
+# On a CPU-only machine, omit these two and run with --device cpu (much slower).
+nvidia-cublas-cu12==12.9.2.10
+nvidia-cudnn-cu12==9.26.0.51
