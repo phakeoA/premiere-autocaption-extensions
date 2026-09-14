@@ -1,0 +1,419 @@
+"""Guard the whole panel <-> Python process boundary: the ARGUMENTS and the WINDOW.
+
+Two rules, one boundary, because both are properties of how `js/main.js` starts a
+process and both fail silently.
+
+1. THE FLAGS MUST MATCH. `main.js` builds each command line BY HAND, and argparse
+   exits 2 on an unrecognized argument -- so a flag removed from a script while
+   the panel still sends it breaks that feature completely, surfacing only as a
+   bare exit code. Not hypothetical: `--duration` was dropped from run_job.py
+   while main.js kept sending it, and Generate was dead end to end until this
+   check found it.
+
+2. NOTHING MAY OPEN A CONSOLE WINDOW. A console window takes the FOREGROUND,
+   which alt-tabs the user out of Premiere -- once per spawn, and the diagnostics
+   strip spawns on every click. There are two independent ways to get one, and
+   the project shipped both:
+
+     - `python.exe` is console-subsystem, so Windows gives it a console.
+       `pythonw.exe` is the same interpreter built for the GUI subsystem and gets
+       none. ⛔ `windowsHide: true` DOES NOT HELP: CEP 9.4 bundles Node v8.6.0 and
+       that option was added in v8.8.0, so it is an unread key on a plain object.
+       It was recorded as the fix and shipped as one, for nothing.
+     - ffmpeg and ffprobe are console apps too, and they are started by PYTHON,
+       so the parent's subsystem is irrelevant. They need CREATE_NO_WINDOW.
+
+   Both rules are checked here rather than trusted, because "the window stopped
+   appearing" is the only symptom and nobody re-tests it after an unrelated edit.
+
+The Python side is scoped by walking imports out from the scripts main.js
+actually spawns, so a new runtime module is covered the day it is added, and dev
+tools that never run while Premiere is in front are not.
+
+    python tools/check_panel_args.py
+
+Exit 0 if everything matches, 1 otherwise. Run it after changing either side.
+"""
+
+import os
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import check_jsx                   # noqa: E402  (its comment/string stripper)
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MAIN_JS = os.path.join(ROOT, "js", "main.js")
+HOST_JSX = os.path.join(ROOT, "jsx", "host.jsx")
+INDEX_HTML = os.path.join(ROOT, "index.html")
+
+# EXT + '/tools/<name>.py' followed by the flags of that same array literal.
+_SPAWN = re.compile(r"EXT\s*\+\s*'/tools/([A-Za-z0-9_]+\.py)'(.*?)\]", re.S)
+_FLAG = re.compile(r"'(--[a-z0-9-]+)'")
+
+_INTERPRETER = re.compile(r"/\.venv/Scripts/(python\w*\.exe)")
+_IMPORT = re.compile(r"^\s*import\s+([A-Za-z_][A-Za-z0-9_]*)", re.M)
+_SUBPROCESS_CALL = re.compile(r"subprocess\.(Popen|run|call|check_output|check_call)\s*\(")
+
+
+def _call_text(src, open_paren):
+    """The source of one call, from its '(' to the matching ')'.
+
+    Bounded to the single call on purpose. Searching for `creationflags` by line,
+    or anywhere after the call, passes a call whose NEIGHBOUR sets the flag --
+    which is the same mistake style_mogrt.find_param() documents for unbounded
+    element matching (01_traps.md SS10).
+    """
+    depth, i = 0, open_paren
+    while i < len(src):
+        if src[i] == "(":
+            depth += 1
+        elif src[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return src[open_paren:i + 1]
+        i += 1
+    return src[open_paren:]
+
+
+_PUSH = re.compile(r"\.push\s*\(")
+_CONSUMED = re.compile(r"\b(?:runJob|python)\s*\(\s*args\b")
+
+
+def _pushed_flags(src):
+    """Every flag inside every `.push(...)` call in `src`.
+
+    Scans the whole balanced call, not just the first argument: one push commonly
+    carries several flags across continuation lines, and matching only what
+    follows `.push(` silently saw `--clip-start` while missing `--clip-in` and
+    `--clip-out` on the next two lines. Shares _call_text with the spawn check
+    rather than growing a second paren scanner.
+    """
+    out = set()
+    for m in _PUSH.finditer(src):
+        out |= set(_FLAG.findall(_call_text(src, m.end() - 1)))
+    return out
+
+
+_INLINE = re.compile(r"^\s*\)")
+
+
+def spawns(js):
+    """(script, flags, attribution) for every command line main.js builds.
+
+    Flags arrive two ways and BOTH have to be checked. The array literal is the
+    easy half; the other half is conditional `args.push('--flag', value)` after
+    it, which is how optional arguments are added -- and a stale one there fails
+    exactly as hard, since argparse exits 2 on any unrecognized flag.
+
+    A push belongs to a command line if it lies between that array literal and the
+    `runJob(args)` / `python(args)` that consumes it. Three shapes exist and they
+    are NOT interchangeable:
+
+      'inline'      the literal is passed straight into the call -- `python([...])`
+                    -- so the `]` is followed by `)`. There is no `args` variable
+                    and there are NO pushes. ⛔ Getting this wrong is not
+                    theoretical: scanning forward from an inline call swept into
+                    the NEXT function and credited list_fonts.py with `--font`,
+                    reporting a flag that main.js never sends to it.
+      'window'      the literal is assigned, then pushed to, then consumed.
+      'unresolved'  neither shape matched. Reported as a PROBLEM rather than
+                    guessed at with a fixed-size window: a checker that cannot
+                    tell which flags belong to a command has stopped checking,
+                    and must say so instead of quietly passing.
+    """
+    for m in _SPAWN.finditer(js):
+        flags = set(_FLAG.findall(m.group(2)))
+        tail = js[m.end():]
+        if _INLINE.match(tail):
+            yield m.group(1), flags, "inline"
+            continue
+        use = _CONSUMED.search(tail)
+        if not use:
+            yield m.group(1), flags, "unresolved"
+            continue
+        yield m.group(1), flags | _pushed_flags(tail[:use.start()]), "window"
+
+
+def accepted(script):
+    """Flags a script's argparse will accept, from its own --help."""
+    path = os.path.join(ROOT, "tools", script)
+    proc = subprocess.run([sys.executable, path, "--help"],
+                          capture_output=True, text=True)
+    return set(re.findall(r"(--[a-z0-9-]+)", proc.stdout))
+
+
+def required(script):
+    src = open(os.path.join(ROOT, "tools", script), encoding="utf-8").read()
+    return set(re.findall(r'add_argument\("(--[a-z-]+)"[^)]*required=True', src))
+
+
+# ---------------------------------------------------------------------------
+# rule 3: the panel <-> host.jsx bridge
+#
+# 01_traps.md SS36 closed half of this: check_jsx now resolves ac*() calls WITHIN
+# host.jsx. The other half is the evalScript hop, where main.js names a host
+# function in a STRING -- invisible to every parser on both sides. One commit
+# after SS36, `host('acPlayhead()')` shipped against a function that returns a
+# bare number while the panel read `.seconds` off it, so the preview silently
+# pinned itself to 0:00 and the "playhead unreadable" warning could never fire.
+#
+# Two things have to hold, and neither is checkable from one file alone:
+#   - the name resolves to a function in host.jsx
+#   - that function always returns the JSON ENVELOPE the panel parses
+# ---------------------------------------------------------------------------
+
+_HOST_CALL = re.compile(r"host\(\s*'(ac[A-Za-z0-9_]*)\s*\(")
+_HOST_DEF = re.compile(r"\bfunction\s+(ac[A-Za-z0-9_]*)\s*\([^)]*\)\s*\{")
+_RETURN = re.compile(r"\breturn\b([^;\n]*)")
+
+
+def _function_body(src, name):
+    """The balanced body of `function name(...) { ... }`, or None."""
+    m = re.search(r"\bfunction\s+%s\s*\([^)]*\)\s*\{" % re.escape(name), src)
+    if not m:
+        return None
+    depth, i = 0, m.end() - 1
+    while i < len(src):
+        if src[i] == "{":
+            depth += 1
+        elif src[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return src[m.end():i]
+        i += 1
+    return src[m.end():]
+
+
+def bridge_problems(js, jsx):
+    """Every host() call must name a real function that replies with JSON."""
+    out = []
+    defined = set(_HOST_DEF.findall(jsx))
+    for name in sorted(set(_HOST_CALL.findall(js))):
+        if name not in defined:
+            out.append("main.js calls host('%s()') but host.jsx defines no such "
+                       "function" % name)
+            continue
+        body = _function_body(jsx, name)
+        if body is None:
+            continue
+        bad = []
+        for expr in _RETURN.findall(body):
+            expr = expr.strip()
+            if not expr:
+                continue                       # bare `return;` inside a helper
+            # A reply is an envelope if it is built as a JSON object literal, or
+            # delegates to one of the helpers that build one.
+            if (expr.startswith("'{") or expr.startswith('"{')
+                    or re.match(r"ac(Fail|Rollback)\b", expr)
+                    or re.match(r"ac[A-Za-z0-9_]*JSON\b", expr)):
+                continue
+            bad.append(expr[:48])
+        if bad:
+            out.append("host.jsx %s() is called across the bridge but returns a "
+                       "non-JSON value the panel cannot parse: %s"
+                       % (name, ", ".join(repr(b) for b in bad)))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# rule 4: the ids main.js reads and the ids index.html declares are one set
+#
+# Both directions break silently. A control in the HTML that nothing reads is a
+# dead knob -- the sliders sat in this state for part of one session with every
+# checker green. An id main.js reads that the HTML lacks is worse: $() returns
+# null and the first consumer is setBusy, so the panel wedges mid-run.
+# ---------------------------------------------------------------------------
+
+_HTML_ID = re.compile(r'\bid="([A-Za-z][A-Za-z0-9_-]*)"')
+_JS_ID = re.compile(r"\$\(\s*'([A-Za-z][A-Za-z0-9_-]*)'\s*\)")
+# Read by CSS or by markup only; never by script.
+_ID_NOT_READ_BY_JS = {"form"}
+
+
+def id_problems(js, html):
+    """⚠️ Runs on RAW main.js, never on check_jsx.strip_noise() output. That
+    stripper blanks string literals, so `$('go')` becomes `$(    )` and the scan
+    silently finds zero ids -- a clean pass measuring nothing."""
+    declared = set(_HTML_ID.findall(html))
+    read = set(_JS_ID.findall(js))
+    out = []
+
+    # Direction 1 is exact: a literal $('x') with no such id returns null.
+    for name in sorted(read - declared):
+        out.append("main.js reads $('%s') but index.html declares no such id -- "
+                   "$() returns null" % name)
+
+    # Direction 2 asks a WIDER question, deliberately. Not every id is reached
+    # through a literal: the slider readouts are looked up from a table,
+    # `$(pairs[i][1])`, so scanning only for `$('x')` reported two live controls
+    # as dead. The real question is whether main.js mentions the id at all.
+    mentioned = set(re.findall(r"['\"]([A-Za-z][A-Za-z0-9_-]*)['\"]", js))
+    for name in sorted(declared - _ID_NOT_READ_BY_JS):
+        if name not in mentioned:
+            out.append("index.html declares id=\"%s\" but main.js never mentions "
+                       "it -- a dead control" % name)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# rule 2: nothing the panel starts may open a console window
+# ---------------------------------------------------------------------------
+
+def unhidden_spawns(src):
+    """Line numbers of subprocess calls that do not pass creationflags."""
+    out = []
+    for m in _SUBPROCESS_CALL.finditer(src):
+        call = _call_text(src, m.end() - 1)
+        if "creationflags" not in call:
+            out.append((src.count("\n", 0, m.start()) + 1, m.group(1)))
+    return out
+
+
+def runtime_modules(scripts):
+    """Every tools/*.py reachable from the scripts main.js spawns.
+
+    Walked rather than listed so a module added tomorrow is covered tomorrow, and
+    so dev-only checkers -- which spawn Python freely and never run while
+    Premiere is in the foreground -- stay out of scope by construction.
+    """
+    seen, queue = set(), list(scripts)
+    while queue:
+        name = queue.pop()
+        path = os.path.join(ROOT, "tools", name)
+        if name in seen or not os.path.isfile(path):
+            continue
+        seen.add(name)
+        src = open(path, encoding="utf-8").read()
+        for mod in _IMPORT.findall(src):
+            if os.path.isfile(os.path.join(ROOT, "tools", mod + ".py")):
+                queue.append(mod + ".py")
+    return sorted(seen)
+
+
+# Calibration. A checker that has never seen the failure it exists to catch has
+# not been shown to catch it -- and the harnesses in this project have lied three
+# separate times (01_traps.md SS10).
+_KNOWN_BAD = 'proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)\n'
+_KNOWN_GOOD = ('proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,\n'
+               '                        **{"creationflags": 0x08000000})\n')
+
+
+def calibrate():
+    """Prove the scanner separates a hidden spawn from a visible one."""
+    problems = []
+    if not unhidden_spawns(_KNOWN_BAD):
+        problems.append("scanner MISSED a bare subprocess.Popen")
+    if unhidden_spawns(_KNOWN_GOOD):
+        problems.append("scanner flagged a spawn that does pass creationflags")
+    return problems
+
+
+def main():
+    js = open(MAIN_JS, encoding="utf-8").read()
+    problems = 0
+    seen = 0
+
+    for script, flags, how in spawns(js):
+        if not os.path.isfile(os.path.join(ROOT, "tools", script)):
+            print("MISSING  main.js spawns tools/%s, which does not exist" % script)
+            problems += 1
+            continue
+        seen += 1
+        known = accepted(script)
+        unknown = sorted(flags - known)
+        # A conditional push (`if (font) args.push('--font', font)`) sits outside
+        # the array literal, so absence here is not proof the panel never sends
+        # it. Unknown flags are the failure that matters; missing required ones
+        # are reported but checked against the whole file.
+        missing = sorted(f for f in required(script) if ("'%s'" % f) not in js)
+
+        if how == "unresolved":
+            print("FAIL  %-18s cannot tell which pushed flags belong to it -- has"
+                  " the main.js pattern changed?" % script)
+            problems += 1
+        status = "ok" if not (unknown or missing) else "FAIL"
+        print("%-5s %-18s %d flags (%s)" % (status, script, len(flags), how))
+        for f in unknown:
+            print("        unknown: %s  -- argparse would exit 2" % f)
+            problems += 1
+        for f in missing:
+            print("        required but never sent: %s" % f)
+            problems += 1
+
+    if not seen:
+        print("FAIL  found no Python spawns in main.js -- has the pattern changed?")
+        problems += 1
+
+    # --- rule 2: the window ---------------------------------------------------
+    print()
+    for why in calibrate():
+        print("FAIL  CALIBRATION: %s" % why)
+        problems += 1
+
+    interpreters = set(_INTERPRETER.findall(js))
+    if not interpreters:
+        print("FAIL  no .venv interpreter path found in main.js -- pattern changed?")
+        problems += 1
+    for exe in sorted(interpreters):
+        if exe == "pythonw.exe":
+            print("ok    main.js spawns %s (no console is allocated)" % exe)
+        else:
+            print("FAIL  main.js spawns %s -- console-subsystem, so Windows gives it a"
+                  " console window that STEALS FOCUS. Use pythonw.exe." % exe)
+            problems += 1
+
+    # Checked against the CODE, not the source text. The comment above SPAWN_OPTS
+    # explains why windowsHide must not come back and necessarily names it, so a
+    # raw substring search flags the warning against re-introducing the bug.
+    # check_jsx.strip_noise() already blanks comments and strings while preserving
+    # line numbers -- reuse it rather than growing a second stripper here.
+    if "windowsHide" in check_jsx.strip_noise(js):
+        print("FAIL  main.js still passes windowsHide -- CEP 9.4 is Node v8.6.0 and"
+              " that option arrived in v8.8.0, so it does nothing but look like a fix")
+        problems += 1
+    else:
+        print("ok    main.js does not rely on windowsHide (unsupported on Node 8.6)")
+
+    # --- rule 3: the panel <-> host.jsx bridge -------------------------------
+    print()
+    jsx = open(HOST_JSX, encoding="utf-8").read()
+    bridge = bridge_problems(js, jsx)
+    for why in bridge:
+        print("FAIL  %s" % why)
+    problems += len(bridge)
+    if not bridge:
+        n = len(set(_HOST_CALL.findall(js)))
+        print("ok    %d host() call(s) resolve and reply with a JSON envelope" % n)
+
+    # --- rule 4: element ids ------------------------------------------------
+    html = open(INDEX_HTML, encoding="utf-8").read()
+    ids = id_problems(js, html)
+    for why in ids:
+        print("FAIL  %s" % why)
+    problems += len(ids)
+    if not ids:
+        print("ok    %d element id(s) declared and read agree"
+              % len(set(_JS_ID.findall(js))))
+
+    modules = runtime_modules([s for s, _f, _h in spawns(js)])
+    for name in modules:
+        src = open(os.path.join(ROOT, "tools", name), encoding="utf-8").read()
+        bare = unhidden_spawns(src)
+        if bare:
+            for line_no, call in bare:
+                print("FAIL  tools/%s:%d  subprocess.%s without creationflags -- a"
+                      " console window here alt-tabs the user out of Premiere"
+                      % (name, line_no, call))
+            problems += len(bare)
+    print("ok    %d runtime module(s) start no visible process  (%s)"
+          % (len(modules), ", ".join(modules)))
+
+    print("\n%d script(s) checked, %d problem(s)" % (seen, problems))
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

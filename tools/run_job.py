@@ -24,10 +24,15 @@ import traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import chunk as chunker            # noqa: E402
+import font_metrics                # noqa: E402
 import list_fonts                  # noqa: E402
-import make_mogrt                  # noqa: E402
-import render_captions as rc       # noqa: E402
+import style_mogrt                 # noqa: E402
 import transcribe as tr            # noqa: E402
+
+# A box with no measurable width is point text (Simple Web Caption is 0 x 0): it
+# never wraps, so the only limit is the frame. Adobe's own boxed templates are
+# 1783 of a 1920-wide comp, so borrow that ratio rather than inventing one.
+_POINT_TEXT_MARGIN = 1783.0 / 1920.0
 
 
 def emit(**kw):
@@ -44,59 +49,223 @@ def discard(path):
         pass
 
 
-def resolve_font(name):
-    """Family name -> font file. PIL cannot resolve a family name itself."""
-    if not name:
-        return None
-    return list_fonts.families().get(name)
+def _face_and_box(template, font_name):
+    """(face, postscript_name, box_width, tracking) for whatever font will RENDER.
+
+    Which is not always the font the panel chose. If no font is picked, or the
+    chosen one cannot be opened, the template keeps its own typeface -- so that
+    is the one to measure. Reverse-mapping its PostScript name back to a file is
+    what makes a size-only run measurable at all.
+    """
+    try:
+        info = style_mogrt.read_style(template)
+    except style_mogrt.StyleError:
+        return None, None, 0, 0
+    sheets = info.get("sheets") or []
+    if not sheets:
+        return None, None, 0, 0
+
+    width = sheets[0].get("box", (0, 0))[0] or 0
+    if width <= 0:
+        frame = info.get("framesize") or (1920, 1080)
+        width = frame[0] * _POINT_TEXT_MARGIN
+    tracking = sheets[0].get("tracking") or 0
+
+    chosen_ps = list_fonts.postscript_for_family(font_name) if font_name else None
+    candidates = []
+    if chosen_ps:
+        path = list_fonts.families().get(font_name)
+        if path:
+            candidates.append((path, chosen_ps))
+    # The template's own face, as the fallback to MEASURE (never to bake -- it is
+    # already in the template).
+    candidates.append((list_fonts.path_for_postscript(sheets[0].get("font")), None))
+
+    for path, ps in candidates:
+        if not path:
+            continue
+        try:
+            return font_metrics.Font(path), ps, width, tracking
+        except (font_metrics.FontError, OSError):
+            continue
+    return None, None, width, tracking
 
 
-def build(media, mode, case, fps, workdir, srt_path, model, lang,
-          font_name, template, width, height, duration):
+def resolve_style(template, height, font_name, size_pct):
+    """(style, budget) -- ONE decision, because they must never disagree.
+
+    ⛔ THESE WERE TWO FUNCTIONS AND THE SPLIT WAS A BUG. `resolve_style` baked a
+    font size unconditionally while `caption_budget` returned None whenever the
+    font could not be measured -- so an unmeasurable font got the RAISED size
+    baked in and the chunker fell back to its 24-character rule, which is
+    calibrated for the stock 105 px. That combination is exactly the shipping
+    truncation of 01_traps.md SS34, reached by failing OPEN. It was reachable
+    three ways: before the font list finishes loading, if listing fonts fails at
+    all, and for any installed face with no usable cmap (Symbol, Webdings,
+    Wingdings all raise here).
+
+    🔑 THE RULE: never bake a size we cannot measure. If no face can be measured,
+    nothing is written -- not the size, not the font -- and the template renders
+    exactly as Adobe shipped it, which is the one configuration known to be
+    self-consistent. The caller reports that, loudly, because a size slider that
+    silently does nothing is its own defect.
+
+    Position is never written here at all: matrix v5 showed the stock template
+    already places the caption correctly and every value tried moved it away from
+    right (SS28). The comp rebuild is not written either: v6 showed it breaks
+    rendering outright (SS29).
+    """
+    face, chosen_ps, width, tracking = _face_and_box(template, font_name)
+    if face is None:
+        return {}, None
+
+    font_size = style_mogrt.font_px(height, size_pct)
+    style = {"font_size": font_size}
+    # Bake the family only when it resolved to a real PostScript name. Baking a
+    # family name instead would be a silent no-op: Premiere falls back without
+    # complaining, so it looks like it worked (SS21).
+    if chosen_ps:
+        style["font"] = chosen_ps
+    return style, font_metrics.LineBudget(face, font_size, width, tracking)
+
+
+def build(job):
+    """Run the pipeline. `job` is the parsed command line.
+
+    Taking the whole options object rather than sixteen positional parameters is
+    deliberate: argparse stays the single source of truth for the panel <-> Python
+    contract. The previous signature had to be hand-forwarded from argparse, and
+    the two lists silently drifted the moment an option was added or removed.
+    """
+    workdir, fps = job.workdir, job.fps
     if not os.path.isdir(workdir):
         os.makedirs(workdir)
 
+    style, budget = resolve_style(job.template, job.height, job.font, job.size_pct)
+    # Written ONLY when asked for. The stock template is correct, so the default
+    # is to leave it alone rather than re-assert a value (01_traps.md SS28).
+    #
+    # ⛔ This used to key off `y` alone, so `--x 0.42` with no `--y` was accepted,
+    # parsed, and SILENTLY IGNORED -- the horizontal trim did nothing at all. It
+    # was unreachable while nothing sent x on its own; the sliders make it a
+    # one-click path. Either axis now writes, with the other left at centre.
+    position = None
+    if job.x is not None or job.y is not None:
+        position = (0.5 if job.x is None else job.x,
+                    0.5 if job.y is None else job.y)
+    scale = job.scale
+
     emit(stage="audio", pct=5, msg="Extracting audio")
     wav = os.path.join(workdir, "audio.wav")
-    tr.extract_audio(media, wav)
+    tr.extract_audio(job.media, wav)
 
     emit(stage="transcribe", pct=15, msg="Loading model")
     # Reuse the wav already extracted; otherwise transcribe() extracts a second
     # copy into the project folder and leaves it behind.
-    result = tr.transcribe(media, model_name=model, device="cuda", lang=lang,
-                           wav=wav)
+    result = tr.transcribe(job.media, model_name=job.model, device="cuda",
+                           lang=job.lang, wav=wav)
+    # Read the audio's own speech boundaries BEFORE the wav is discarded, and
+    # correct the word starts with them. Whisper's first word after a pause begins
+    # at the BACK OF THE PAUSE -- median 0.43s early, worst 0.88s measured.
+    #
+    # This happens here, upstream of chunking, and that ordering is the point: the
+    # chunker breaks captions on `max_gap`, and the uncorrected timings were
+    # collapsing real pauses below that threshold, so it failed to break where a
+    # new sentence began. (tr.anchor_word_starts)
+    segments = tr.speech_segments(wav)
     discard(wav)
     if not result["words"]:
         raise RuntimeError("no speech found in the audio")
 
+    anchored = tr.anchor_word_starts(result["words"], segments)
+    nudged = sum(1 for a, b in zip(result["words"], anchored) if b["t0"] > a["t0"] + 1e-6)
+    result["words"] = anchored
+    if segments:
+        emit(stage="align", pct=68,
+             msg="%d speech runs; %d word start(s) held back to the voice"
+                 % (len(segments), nudged))
+
     emit(stage="chunk", pct=70,
          msg="%d words in %.0fs" % (len(result["words"]), result["duration"]))
-    chunks = chunker.chunk_words(result["words"], mode=mode, case=case)
+    if budget:
+        emit(stage="chunk", pct=72, msg="Caption budget: %s" % budget.describe())
+    else:
+        # Loud, not silent. The size was NOT applied, and a slider that quietly
+        # does nothing is the failure this whole path exists to prevent.
+        emit(stage="chunk", pct=72,
+             msg="No font could be measured, so size and font were left alone "
+                 "and the template renders as Adobe shipped it")
+    chunks = chunker.chunk_words(result["words"], mode=job.mode, case=job.case,
+                                 fits=budget)
     if not chunks:
         raise RuntimeError("transcript produced no caption chunks")
 
     # The .srt is the deliverable, so it is written before the fragile part.
-    with open(srt_path, "w", encoding="utf-8") as f:
+    #
+    # 🔑 In MEDIA time, deliberately, and before the timeline offset below. The
+    # .srt is written beside the source video and is opened against that video,
+    # so it must match the file's own clock -- while the clips placed on the
+    # timeline must match the sequence's. Same captions, two clocks; conflating
+    # them is the bug this whole section exists to prevent.
+    with open(job.srt, "w", encoding="utf-8") as f:
         f.write(chunker.to_srt(chunks))
-    emit(stage="srt", pct=75, msg="Wrote %s" % os.path.basename(srt_path))
+    emit(stage="srt", pct=75, msg="Wrote %s" % os.path.basename(job.srt))
+
+    # Media time -> sequence time. Both defaults are 0 for the mixdown path,
+    # where the media IS the sequence and this is a no-op.
+    audible_end = job.clip_out if job.clip_out is not None else float("inf")
+    trimmed = [c for c in chunks if job.clip_in <= c["t0"] < audible_end]
+    if trimmed != chunks:
+        # Captions for audio the edit cut away have nowhere to go: placing them
+        # would put words on screen over a part of the clip that is not there.
+        emit(stage="templates", pct=78,
+             msg="%d caption(s) fall outside the clip's trim and were dropped"
+                 % (len(chunks) - len(trimmed)))
+        chunks = trimmed
+        if not chunks:
+            raise RuntimeError("every caption falls outside the selected clip's "
+                               "in/out range")
+    offset = job.clip_start - job.clip_in
 
     # One template PER CAPTION now, because the text is baked into it rather than
     # written afterwards -- setValue() on Source Text renders the graphic blank.
     # Deduping by duration is no longer possible; the temp files are wiped anyway.
     emit(stage="templates", pct=80, msg="Preparing %d captions" % len(chunks))
     items = []
+    shrunk = 0
     for i, c in enumerate(chunks):
-        seconds = max(c["t1"] - c["t0"], 1.0 / fps)
+        # Clamp the tail to the clip's out-point so a caption cannot outlive the
+        # clip it belongs to.
+        end = min(c["t1"], audible_end)
+        seconds = max(end - c["t0"], 1.0 / fps)
         out = os.path.join(workdir, "cap_%03d.mogrt" % i)
-        make_mogrt.set_duration(template, seconds, out, fps,
-                                strip=False, font=font_name, text=c["text"])
-        items.append({"text": c["text"], "t0": c["t0"], "mogrt": out})
+        # A chunk the budget rejected is a SINGLE word wider than the whole box,
+        # which no chunking can shorten. Each caption is already its own .mogrt,
+        # so the size is a per-caption property for free: drop just this one
+        # rather than the whole run's. A rare word a fifth smaller reads as a
+        # design choice; the same word cut in half reads as a broken panel.
+        this = style
+        if budget and not budget(c["text"]):
+            smaller = budget.max_size(c["text"])
+            if smaller and smaller < style["font_size"]:
+                this = dict(style, font_size=smaller)
+                shrunk += 1
+        style_mogrt.restyle(job.template, out, duration=seconds, fps=fps,
+                            text=c["text"], position=position, scale=scale,
+                            **this)
+        # The manifest is consumed by acPlace(), which places at SEQUENCE time.
+        items.append({"text": c["text"], "t0": round(c["t0"] + offset, 4),
+                      "mogrt": out})
+    if shrunk:
+        emit(stage="templates", pct=85,
+             msg="%d caption(s) held a word too wide for the box; "
+                 "those were sized down to fit" % shrunk)
 
     manifest = os.path.join(workdir, "manifest.json")
     with open(manifest, "w", encoding="utf-8") as f:
         json.dump({"fps": fps, "items": items}, f, ensure_ascii=False)
 
-    emit(stage="done", pct=100, manifest=manifest, srt=srt_path,
+    emit(stage="done", pct=100, manifest=manifest, srt=job.srt,
          count=len(items), templates=len(items),
          seconds=round(result["transcribe_seconds"], 1))
 
@@ -113,18 +282,30 @@ def main():
     ap.add_argument("--lang", default="en")
     ap.add_argument("--font", default=None)
     ap.add_argument("--template", required=True)
-    # Percent of frame height, not pixels: one setting then reads the same at
-    # every resolution instead of being tuned per sequence.
-    ap.add_argument("--size-pct", type=float, default=5.0, dest="size_pct")
-    ap.add_argument("--y", type=float, default=0.78)
+    # Percent of frame height, not pixels: one setting reads the same at every
+    # resolution. 10.7% = 205 px on a 1920-tall frame, the size the USER picked
+    # from matrix v6.
+    ap.add_argument("--size-pct", type=float, default=10.7, dest="size_pct")
+    # Normalized, 0.5 is centre. DEFAULT None = do not write position at all;
+    # the stock template already places the caption correctly (01_traps.md SS28).
+    # y is a fine TRIM: it clips off the bottom of frame past about 0.63.
+    ap.add_argument("--x", type=float, default=None)
+    ap.add_argument("--y", type=float, default=None)
+    ap.add_argument("--scale", type=float, default=None)
     ap.add_argument("--width", type=int, default=1080)
     ap.add_argument("--height", type=int, default=1920)
-    ap.add_argument("--duration", type=float, default=0.0)
+    # Where the transcribed media sits on the timeline, when captioning one clip
+    # rather than the whole sequence. A word at media time m is HEARD at
+    # clip-start + (m - clip-in), and media outside [in, out) has been trimmed
+    # away and is not audible at all. Defaults describe "the media IS the
+    # sequence", which is what the mixdown path produces.
+    ap.add_argument("--clip-start", type=float, default=0.0, dest="clip_start")
+    ap.add_argument("--clip-in", type=float, default=0.0, dest="clip_in")
+    ap.add_argument("--clip-out", type=float, default=None, dest="clip_out")
     a = ap.parse_args()
 
     try:
-        build(a.media, a.mode, a.case, a.fps, a.workdir, a.srt, a.model, a.lang,
-              a.font, a.template, a.width, a.height, a.duration)
+        build(a)
         return 0
     except Exception as exc:
         emit(stage="error", msg=str(exc), detail=traceback.format_exc()[-800:])

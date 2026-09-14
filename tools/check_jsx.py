@@ -89,6 +89,35 @@ def strip_noise(src):
     return "".join(out)
 
 
+_DEF_RE = re.compile(r"\bfunction\s+(ac[A-Za-z0-9_]*)\s*\(")
+_CALL_RE = re.compile(r"(?<![.\w$])(ac[A-Za-z0-9_]*)\s*\(")
+
+
+def unresolved_calls(clean):
+    """Every ac*() call must resolve to an ac* function defined in the same file.
+
+    THIS CHECK EXISTS BECAUSE ITS ABSENCE SHIPPED A DEAD BUTTON. `acPlace()`
+    called `acTicks()`, which nothing defined. ExtendScript throws at the call,
+    the try/catch around importMGT swallowed it into "Placing caption 1 of 38
+    failed", and Generate was dead end to end. Three checkers and 35 assertions
+    passed, because all of them checked syntax, arguments or bytes -- and a
+    reference to a function that does not exist is none of those things.
+
+    Scoped to the `ac` prefix on purpose. Every function in host.jsx carries it,
+    the panel only ever calls `ac*`, and nothing in ExtendScript's own globals
+    does -- so the rule needs no allowlist to maintain and cannot drift into false
+    positives the way "any unknown identifier" would. The `(?<![.\\w$])` guard
+    keeps `x.acFoo()` (a property, not a global) out of it.
+    """
+    defined = set(_DEF_RE.findall(clean))
+    out = []
+    for line_no, line in enumerate(clean.split("\n"), 1):
+        for name in _CALL_RE.findall(line):
+            if name not in defined and name not in ("ac",):
+                out.append((line_no, name))
+    return defined, out
+
+
 def check(path):
     src = io.open(path, encoding="utf-8").read()
     clean = strip_noise(src)
@@ -128,6 +157,12 @@ def check(path):
                 and "Array" not in line:
             problems.append((idx, "ES5 method, unreliable in ExtendScript",
                              raw[idx - 1].strip()))
+
+    if es3:
+        _defined, missing = unresolved_calls(clean)
+        for line_no, name in missing:
+            problems.append((line_no, "calls %s(), which is never defined" % name,
+                             raw[line_no - 1].strip()))
 
     for opener, closer, name in (("{", "}", "braces"), ("(", ")", "parens"),
                                  ("[", "]", "brackets")):

@@ -89,6 +89,41 @@ def find_ffmpeg():
         "ffmpeg not found. Put it on PATH, or set AUTOCAPTION_FFMPEG to ffmpeg.exe.")
 
 
+# ⛔ EVERY child process started from here MUST go through run_quiet().
+#
+# ffmpeg and ffprobe are CONSOLE-subsystem executables. Windows allocates a
+# console window for each one, and that window takes the FOREGROUND -- which
+# alt-tabs the user out of Premiere mid-run, twice per Generate. Running the
+# panel's Python as pythonw.exe does not help here: the console belongs to the
+# grandchild, and it is allocated on its own account.
+#
+# CREATE_NO_WINDOW is the only thing that stops the allocation. Not
+# `startupinfo`/SW_HIDE, which lets the console be created and then hides it --
+# by which point the foreground has already moved.
+#
+# Written as a plain int passed to an explicit `creationflags=`, not as a
+# **kwargs dict: subprocess accepts 0 everywhere, and the flag then reads at the
+# call site instead of hiding inside a splat that no reader -- and no checker --
+# can see through.
+_NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+
+def run_quiet(cmd):
+    """Run a console tool to completion, capturing both streams, showing nothing.
+
+    The single door to the outside world for this module. Both ffmpeg call sites
+    had hand-rolled the same Popen/communicate pair, which is how both of them
+    came to be missing the one flag that matters -- a rule enforced at each call
+    site is a rule that holds until somebody adds a call site.
+
+    tools/check_panel_args.py asserts nothing here spawns any other way.
+    """
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            creationflags=_NO_WINDOW)
+    out, err = proc.communicate()
+    return proc.returncode, out or b"", err or b""
+
+
 def has_audio_stream(media):
     """ffmpeg's failure for a silent video is 'Invalid argument', which tells the
     user nothing. Ask ffprobe first so the panel can say what is actually wrong."""
@@ -96,12 +131,10 @@ def has_audio_stream(media):
     probe = probe.replace("ffmpeg", "ffprobe") if not os.path.isfile(probe) else probe
     if not os.path.isfile(probe):
         return True                      # cannot check; let ffmpeg try
-    proc = subprocess.Popen(
+    _rc, out, _err = run_quiet(
         [probe, "-v", "error", "-select_streams", "a", "-show_entries",
-         "stream=index", "-of", "csv=p=0", media],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    out, _err = proc.communicate()
-    return bool((out or b"").strip())
+         "stream=index", "-of", "csv=p=0", media])
+    return bool(out.strip())
 
 
 def extract_audio(media, out_wav):
@@ -118,13 +151,12 @@ def extract_audio(media, out_wav):
         "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
         out_wav,
     ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    _out, err = proc.communicate()
-    if proc.returncode != 0:
+    rc, _out, err = run_quiet(cmd)
+    if rc != 0:
         # The panel shows this verbatim, so surface ffmpeg's own last line rather
         # than a CalledProcessError carrying the whole command line.
-        detail = (err or b"").decode("utf-8", "replace").strip().splitlines()
-        why = detail[-1] if detail else "ffmpeg exited with %d" % proc.returncode
+        detail = err.decode("utf-8", "replace").strip().splitlines()
+        why = detail[-1] if detail else "ffmpeg exited with %d" % rc
         raise RuntimeError("Could not read audio from %s: %s"
                            % (os.path.basename(media), why))
     if not os.path.isfile(out_wav) or os.path.getsize(out_wav) < 1024:
@@ -140,6 +172,137 @@ def extract_audio(media, out_wav):
 # 19 punctuation marks and 19 capitals on the same audio. Deliberately generic --
 # it must not inject vocabulary into the transcript.
 PUNCTUATION_PROMPT = "Hello, and welcome. Here's the thing: it really matters. Doesn't it?"
+
+
+# Silero's stock settings are wrong for captioning, and wrong in the direction
+# that hides the problem. MEASURED on a 44.9 s skit with known speech onsets:
+#
+#   min_silence_duration_ms=2000  a caption script pauses for ~0.3 s between
+#                                 lines, so every gap is below the threshold and
+#                                 the whole take comes back as ONE segment --
+#                                 which looks like "no silence anywhere", not
+#                                 like a setting that is too coarse.
+#   speech_pad_ms=400             pads each segment 0.4 s outward, i.e. reports
+#                                 speech starting before it does. That is the
+#                                 exact error we are here to correct.
+#
+# At threshold 0.3 / 200 ms / no padding the segment starts land within
+# **0.066 s worst case, 0.005 s mean** of onsets derived two independent ways
+# (Rhubarb phoneme cues, and an RMS energy gate) -- well inside one frame.
+_VAD_THRESHOLD = 0.3
+_VAD_MIN_SILENCE_MS = 200
+
+
+def speech_segments(wav_path):
+    """(start, end) seconds for each run of real speech in a 16 kHz mono WAV.
+
+    Used to correct caption starts: Whisper's word timestamps come from attention
+    alignment, and the first word after a pause is dragged EARLY -- by a median of
+    0.43 s on the measured take. The audio itself is the arbiter of when a voice
+    actually begins, so ask it.
+
+    Returns [] if the audio cannot be read or the VAD finds nothing, because
+    "could not measure" must degrade to "change nothing" rather than to a guess.
+    """
+    try:
+        import wave
+        import numpy as np
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
+    except ImportError:
+        return []
+    try:
+        with wave.open(wav_path) as fh:
+            rate = fh.getframerate()
+            pcm = np.frombuffer(fh.readframes(fh.getnframes()),
+                                dtype=np.int16).astype(np.float32) / 32768.0
+        if fh.getnchannels() > 1:
+            pcm = pcm.reshape(-1, fh.getnchannels()).mean(axis=1)
+        found = get_speech_timestamps(pcm, VadOptions(
+            threshold=_VAD_THRESHOLD,
+            min_silence_duration_ms=_VAD_MIN_SILENCE_MS,
+            speech_pad_ms=0))
+    except Exception:
+        return []
+    return [(s["start"] / float(rate), s["end"] / float(rate)) for s in found]
+
+
+def anchor_word_starts(words, segments):
+    """Stop a word's timing from reaching back into the silence before it.
+
+    THE DEFECT, MEASURED against a take whose true onsets are known to the
+    millisecond. For the first word after a pause, Whisper's [t0, t1] interval
+    contains almost none of the word: t0 sits at the BACK OF THE PAUSE and t1
+    lands on the real onset.
+
+        first word of each line     t0 vs truth      t1 vs truth
+                                    mean -0.446      mean +0.059
+                                    median -0.430    median +0.040
+                                    worst -0.880     --
+
+    So the end is the honest value and the start is the corrupted one, and the
+    error is not an offset to subtract -- it is roughly the word's own
+    Whisper-assigned duration, applied backwards.
+
+    THE RULE: a word may not start before the utterance it ends inside. Clamp t0
+    up to that speech segment's start. For a word in continuous speech the
+    segment began earlier, so the clamp is a no-op by construction -- only
+    post-pause words move, and only ever later.
+
+    🔑 DO THIS BEFORE CHUNKING, not after. It is not merely that captions then
+    start at honest times; the chunker's own `max_gap` break rule reads these
+    gaps, and Whisper's earliness was collapsing real pauses below the threshold.
+    On the measured take the pause before "It's more like..." is 1.02 s, but
+    Whisper reported 0.14 s, so no break was made and the word "IT'S" went on
+    screen 1.86 s before it was spoken, buried mid-caption. Corrected first, the
+    existing 0.40 s rule breaks there on its own.
+
+        phrase captions          worst start error   a line's first word early by
+        no correction                    -0.480 s      mean 1.372 s, max 2.350 s
+        clamping CAPTIONS                -0.020 s      mean 1.639 s, max 2.350 s
+        clamping WORDS (this)            -0.026 s      mean 0.003 s, max 0.026 s
+
+    Clamping captions instead was tried and is strictly worse: it fixes where a
+    caption begins and does nothing about a word buried inside one.
+
+    `segments` empty returns `words` unchanged -- "could not measure" must mean
+    "change nothing", never "guess".
+    """
+    if not segments:
+        return words
+
+    def utterance_of(t):
+        """The utterance containing `t`, or None.
+
+        ⛔ There is deliberately NO "else use the next segment" fallback, and one
+        was written here and had to be removed. Every segment in such a fallback
+        starts AFTER the word's end by construction, so clamping to it and then
+        capping at the word's own end collapsed the word onto that end: zero
+        duration, and up to 0.9 s LATE. It fired on the ordinary case -- a
+        line-final word whose end overshoots the VAD's cut, which 01_traps.md
+        SS37 measures at a mean of +0.059 s -- and shipped that word as a
+        one-frame flash after the speech it names.
+
+        The rule is "a word may not start before the utterance it ENDS inside".
+        A word that ends inside no utterance is one this rule has no opinion
+        about, so it is left exactly as Whisper reported it.
+        """
+        for start, end in segments:
+            if start <= t <= end:
+                return start
+        return None
+
+    out, previous = [], 0.0
+    for word in words:
+        start = word["t0"]
+        utterance = utterance_of(word["t1"])
+        if utterance is not None:
+            # Never past the word's own end: a word keeps its duration even where
+            # the VAD and the transcript disagree about where it sits.
+            start = max(start, min(utterance, word["t1"]))
+        start = max(start, previous)        # order is never allowed to change
+        out.append(dict(word, t0=round(start, 3)))
+        previous = start
+    return out
 
 
 def transcribe(media, model_name="large-v3", device="cuda", lang="en",

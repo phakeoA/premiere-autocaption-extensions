@@ -13,10 +13,6 @@ faster-whisper==1.2.1
 # because the download script is called on its own.
 huggingface-hub==1.31.0
 
-# Only used by tools/render_captions.py, the dormant burned-in overlay path.
-# Safe to drop if you never enable that path.
-pillow==12.3.0
-
 # --- NVIDIA GPU only ----------------------------------------------------------
 # ctranslate2 loads cuBLAS and cuDNN from inside the venv; tools/transcribe.py
 # registers their bin/ directories at import time, because on Windows Python 3.8+

@@ -2,9 +2,9 @@
 
    Each caption is its own Motion Graphics clip, so a wrong word is fixed by
    double-clicking it in Premiere and retyping. Text and duration are baked into
-   each template by tools/make_mogrt.py before placement.
+   each template by tools/style_mogrt.py before placement.
 
-   🔻 THE BUG THAT COST THIS PROJECT THE MOST TIME, finally named by acBisect():
+   🔻 THE BUG THAT COST THIS PROJECT THE MOST TIME, named by a one-click bisect:
    a script-placed template renders fine untouched, and goes INVISIBLE the moment
    the text is written with setValue() on "Source Text". That property is a
    structured text document, not a string -- hence the stray character the
@@ -13,9 +13,9 @@
    ⛔ NEVER call setValue on Source Text on 14.1. Bake the text into
    definition.json's clientControls instead, where duration already works.
 
-   acPlaceOverlay() is kept for the flattened-.mov path, which is not the default:
-   the point of this project is editable captions, and Premiere's decoder choked
-   on the qtrle file anyway.
+   The old acBisect() is gone: tools/style_matrix.py supersedes it, isolating more
+   variables and writing none of them with setValue. Three of acBisect's four
+   cells used exactly the call this file warns against.
 
    Measured facts that still apply on 14.1:
      - TrackItem has no setName, so a placed clip cannot be tagged. The panel
@@ -47,6 +47,125 @@ function acNative(p) {
     return new File(p).fsName;
 }
 
+/* Seconds -> the ticks STRING importMGT wants (02_premiere_api.md: it refuses a
+   Time object).
+
+   ⛔ THIS FUNCTION WAS MISSING. acPlace() called it and nothing defined it, so
+   every placement threw "acTicks is undefined", was swallowed by the try/catch
+   around importMGT, and came back as "Placing caption 1 of N failed" with a full
+   rollback. Generate and the diagnostics strip were both dead end to end.
+   Three checkers passed the whole time: check_jsx.py lints ES3 syntax, not
+   symbols. tools/check_jsx.py now also resolves ac* calls -- see that file.
+
+   `ticksPerFrame` is seq.timebase, an exact integer (fps = ticks/sec ÷ timebase),
+   so snapping here is integer arithmetic with no float drift. Premiere snaps the
+   start to the frame grid regardless -- acTicks(2.0) at 29.97 landed at 2.002 s
+   (01_traps.md) -- so doing it here means the clip starts on the frame we chose
+   rather than wherever the snap lands, and consecutive captions cannot overlap
+   by a part-frame. */
+function acTicks(seconds, ticksPerFrame) {
+    var frames = Math.round(seconds * AC_TICKS_PER_SECOND / ticksPerFrame);
+    if (!(frames > 0)) frames = 0;          // also catches NaN
+    return String(frames * ticksPerFrame);
+}
+
+/* ---- the selected TIMELINE clip ------------------------------------------ *
+
+   ⛔ THIS USED TO READ THE PROJECT PANEL, AND THAT WAS A CORRECTNESS BUG.
+   getProjectViewSelection() hands back a project ITEM, whose media path is the
+   whole source file. The transcript was therefore timed from the start of that
+   FILE while acPlace() places every caption at raw sequence time -- which agree
+   only for a clip sitting at 00:00:00:00, untrimmed. A clip dropped 5 s into the
+   sequence put every caption 5 s early, and a project item cannot even say where
+   it was dropped, or how many times.
+
+   A TIMELINE clip knows both numbers, so ask it instead:
+
+       heard at  =  clip.start + (media time - clip.inPoint)
+
+   so the offset is (start - inPoint), and only media between inPoint and
+   outPoint is audible at all -- captions outside that range belong to audio the
+   edit has trimmed away and must be dropped, not placed.
+
+   Audio tracks are searched first: captioning follows the voice, and a selected
+   audio clip is the more specific intent when both are selected by a linked
+   selection.                                                                  */
+
+function acClipSeconds(value) {
+    // Time objects expose .seconds; some builds hand back a string. Number()
+    // covers both, and NaN is rejected by the caller rather than propagating
+    // into a placement time.
+    try { return Number(value.seconds); } catch (e) { return NaN; }
+}
+
+function acSelectedClip(seq) {
+    var pools = [seq.audioTracks, seq.videoTracks];
+    for (var p = 0; p < pools.length; p++) {
+        var tracks = pools[p];
+        var n = 0;
+        try { n = tracks.numTracks; } catch (e) { continue; }
+        for (var t = 0; t < n; t++) {
+            var clips;
+            try { clips = tracks[t].clips; } catch (e) { continue; }
+            for (var c = 0; c < clips.numItems; c++) {
+                var it = clips[c];
+                var selected = false;
+                try { selected = it.isSelected(); } catch (e) { selected = false; }
+                if (!selected) continue;
+
+                var path = "";
+                try {
+                    if (it.projectItem && it.projectItem.getMediaPath)
+                        path = it.projectItem.getMediaPath();
+                } catch (e) { path = ""; }
+                if (!path) continue;
+
+                var start = acClipSeconds(it.start);
+                var inPoint = acClipSeconds(it.inPoint);
+                var outPoint = acClipSeconds(it.outPoint);
+                // A clip whose numbers cannot be read is worse than no clip: it
+                // would place captions at an offset of NaN, i.e. at zero.
+                if (!(start >= 0) || !(inPoint >= 0) || !(outPoint > inPoint)) continue;
+
+                var nm = "";
+                try { nm = it.name; } catch (e) {}
+                return '{"path":"' + acEsc(path) + '","name":"' + acEsc(nm) +
+                       '","start":' + start + ',"in":' + inPoint +
+                       ',"out":' + outPoint +
+                       ',"kind":"' + (p === 0 ? "audio" : "video") + '"}';
+            }
+        }
+    }
+    return "";
+}
+
+/* Playhead position in seconds, or -1 if this build will not say.
+
+   ⚠️ `getPlayerPosition` IS in ScriptLayerPPro.dll -- calibrated against
+   `createCaptionTrack`, which is known-absent and greps to 0, and against
+   `importMGT`/`activeSequence`, which are known-present. But this DLL has LIED
+   TWICE (`02_premiere_api.md`): `getMGTComponent` and `setEndTime` are both
+   present as symbols and neither is usable. So the symbol is a reason to TRY it,
+   never a reason to assume it worked.
+
+   -1 means "unknown", and the panel places the preview at 0 and says so. A
+   silent 0 would look like a playhead at the start of the sequence. */
+function acPlayhead() {
+    var seq = acSeq();
+    if (!seq) return -1;
+    try {
+        var t = seq.getPlayerPosition();
+        var s = Number(t.seconds);
+        return (s >= 0) ? s : -1;
+    } catch (e) {
+        return -1;
+    }
+}
+
+function acPlayheadJSON() {
+    return '{"ok":true,"seconds":' + acPlayhead() + "}";
+}
+
 /* ---- context ------------------------------------------------------------- */
 
 function acContext() {
@@ -61,18 +180,7 @@ function acContext() {
         tracks.push('{"index":' + i + ',"name":"V' + (i + 1) + '","clips":' + n + "}");
     }
 
-    // A clip selected in the Project panel wins over the sequence, per the
-    // "whichever is selected" rule. These APIs are not on every build, so this
-    // degrades to the sequence rather than throwing.
-    var picked = "";
-    try {
-        var ids = app.getProjectViewIDs ? app.getProjectViewIDs() : null;
-        if (ids && ids.length) {
-            var sel = app.getProjectViewSelection
-                ? app.getProjectViewSelection(ids[0]) : null;
-            if (sel && sel.length && sel[0].getMediaPath) picked = sel[0].getMediaPath();
-        }
-    } catch (e) { picked = ""; }
+    var picked = acSelectedClip(seq);
 
     var projPath = "";
     try { projPath = app.project.path; } catch (e) {}
@@ -86,7 +194,7 @@ function acContext() {
            ',"height":' + seq.frameSizeVertical +
            ',"duration":' + dur +
            ',"projectPath":"' + acEsc(projPath) + '"' +
-           ',"selectedMedia":"' + acEsc(picked) + '"' +
+           ',"selectedClip":' + (picked ? picked : "null") +
            ',"tracks":[' + tracks.join(",") + "]}";
 }
 
@@ -129,7 +237,11 @@ function acRenderAudio(outPath) {
 function acClearTrack(trackIndex) {
     var seq = acSeq();
     if (!seq) return acFail("No sequence is open.");
-    if (trackIndex < 0 || trackIndex >= seq.videoTracks.numTracks)
+    /* Negated form so NaN is REJECTED. `NaN < 0` and `NaN >= n` are both false,
+       so the positive form admits it and indexes videoTracks[NaN]. Every other
+       numeric guard in this file is already written this way; this was the one
+       that was not. */
+    if (!(trackIndex >= 0) || !(trackIndex < seq.videoTracks.numTracks))
         return acFail("Track V" + (trackIndex + 1) + " does not exist.");
 
     var clips = seq.videoTracks[trackIndex].clips;
@@ -143,59 +255,8 @@ function acClearTrack(trackIndex) {
 
 /* ---- place the overlay --------------------------------------------------- */
 
-function acFindImported(name) {
-    // importFiles returns a boolean, not the item, so the bin is scanned backwards
-    // for the newest match.
-    var root = app.project.rootItem;
-    for (var i = root.children.numItems - 1; i >= 0; i--) {
-        var ch = root.children[i];
-        var nm = "";
-        try { nm = ch.name; } catch (e) {}
-        if (nm === name) return ch;
-    }
-    return null;
-}
-
-function acPlaceOverlay(movPath, trackIndex) {
-    var seq = acSeq();
-    if (!seq) return acFail("No sequence is open.");
-    if (trackIndex < 0 || trackIndex >= seq.videoTracks.numTracks)
-        return acFail("Track V" + (trackIndex + 1) + " does not exist.");
-
-    var f = new File(movPath);
-    if (!f.exists) return acFail("Caption overlay not found: " + movPath);
-    var baseName = decodeURI(f.name);
-
-    try { app.project.importFiles([acNative(movPath)], true, app.project.rootItem, false); }
-    catch (e) { return acFail("Importing the overlay failed: " + e.toString()); }
-
-    var pi = acFindImported(baseName);
-    if (!pi) return acFail("Premiere imported the overlay but it was not found in the project.");
-
-    acClearTrack(trackIndex);
-
-    // Track-level first, sequence-level second: which object carries overwriteClip
-    // varies across builds and the DLL symbol does not say.
-    var placed = false, how = "";
-    try {
-        seq.videoTracks[trackIndex].overwriteClip(pi, "0");
-        placed = true; how = "track.overwriteClip";
-    } catch (e1) {
-        try {
-            seq.videoTracks[trackIndex].insertClip(pi, "0");
-            placed = true; how = "track.insertClip";
-        } catch (e2) {
-            return acFail("Could not place the overlay: " + e1.toString() +
-                          " / " + e2.toString());
-        }
-    }
-
-    var n = 0;
-    try { n = seq.videoTracks[trackIndex].clips.numItems; } catch (e) {}
-    if (!n) return acFail("Placement reported success but the track is empty.");
-
-    return '{"ok":true,"track":"V' + (trackIndex + 1) + '","how":"' + how +
-           '","clips":' + n + "}";
+function acRootCount() {
+    try { return app.project.rootItem.children.numItems; } catch (e) { return -1; }
 }
 
 /* ---- editable caption clips --------------------------------------------- *
@@ -203,7 +264,7 @@ function acPlaceOverlay(movPath, trackIndex) {
    double-clicking it in Premiere and typing. That is the whole reason for this
    path over a flattened overlay.
 
-   🔻 THE BUG THAT WASTED THE MOST TIME, NAMED BY acBisect():
+   🔻 THE BUG THAT WASTED THE MOST TIME, NAMED BY A ONE-CLICK BISECT:
    a script-placed template renders fine untouched, and goes INVISIBLE the moment
    the text is written with setValue() on "Source Text". That property is a
    structured text document, not a string -- hence the stray character the
@@ -223,7 +284,11 @@ function acRollback(placed, why) {
 function acPlace(manifestPath, trackIndex) {
     var seq = acSeq();
     if (!seq) return acFail("No sequence is open.");
-    if (trackIndex < 0 || trackIndex >= seq.videoTracks.numTracks)
+    /* Negated form so NaN is REJECTED. `NaN < 0` and `NaN >= n` are both false,
+       so the positive form admits it and indexes videoTracks[NaN]. Every other
+       numeric guard in this file is already written this way; this was the one
+       that was not. */
+    if (!(trackIndex >= 0) || !(trackIndex < seq.videoTracks.numTracks))
         return acFail("Track V" + (trackIndex + 1) + " does not exist.");
 
     var f = new File(manifestPath);
@@ -243,11 +308,18 @@ function acPlace(manifestPath, trackIndex) {
 
     acClearTrack(trackIndex);
 
+    // Exact integer ticks per frame, straight from the sequence. Guarded because
+    // a zero or missing timebase would make every start time NaN, and NaN ticks
+    // place silently at 0 -- 38 captions stacked on frame 1.
+    var tpf = Number(seq.timebase);
+    if (!(tpf > 0)) return acFail("Sequence has no usable timebase.");
+
+    var rootBefore = acRootCount();
     var placed = [];
     for (var i = 0; i < data.items.length; i++) {
         var it = data.items[i];
         var item = null;
-        try { item = seq.importMGT(it.mogrt, acTicks(it.t0), trackIndex, 0); }
+        try { item = seq.importMGT(it.mogrt, acTicks(it.t0, tpf), trackIndex, 0); }
         catch (e) {
             return acRollback(placed, "Placing caption " + (i + 1) + " of " +
                               data.items.length + " failed: " + e.toString());
@@ -260,7 +332,13 @@ function acPlace(manifestPath, trackIndex) {
         // render blank. Placing is now the only thing this loop does.
     }
 
+    // Does importMGT leave a source item in the Project panel? Nothing had ever
+    // checked, and 38 captions could mean 38 strays against the "no mess left
+    // behind" rule. Reported on EVERY run rather than as a one-off diagnostic,
+    // because the answer could differ by template or by Premiere build.
     return '{"ok":true,"placed":' + placed.length +
+           ',"projectItemsBefore":' + rootBefore +
+           ',"projectItemsAfter":' + acRootCount() +
            ',"track":"V' + (trackIndex + 1) + '"}';
 }
 
@@ -284,81 +362,6 @@ function acTemplates() {
         }
     }
     return '{"ok":true,"templates":[' + out.join(",") + "]}";
-}
-
-/* ---- MOGRT bisect -------------------------------------------------------- *
-   Adobe's own Bold Web Caption, dragged onto a track by hand, rendered fine — so
-   the template and the vertical sequence are both innocent and the old failure
-   was in this code. Rather than guess again, place the variables one at a time on
-   one track and LOOK:
-
-     0s  placed by script, template untouched, no text written
-     3s  placed by script, text written via Source Text
-     6s  placed by script, text written, then Vector Motion Position moved
-     9s  placed by script, text written, then Vector Motion Scale changed
-
-   Whichever is the first invisible one names the culprit.                     */
-
-var AC_BISECT_MOGRT = "C:/Program Files/Adobe/Adobe Premiere Pro 2020/Essential Graphics/Captions and Subtitles/Bold Web Caption.mogrt";
-
-function acBisectFindParam(item, matchName, paramName) {
-    var comps;
-    try { comps = item.components; } catch (e) { return null; }
-    if (!comps) return null;
-    for (var c = 0; c < comps.numItems; c++) {
-        var mn = "";
-        try { mn = comps[c].matchName; } catch (e) {}
-        if (mn !== matchName) continue;
-        var props = comps[c].properties, pn;
-        try { pn = props.numItems; } catch (e) { continue; }
-        for (var p = 0; p < pn; p++) {
-            var dn = "";
-            try { dn = props[p].displayName; } catch (e) {}
-            if (dn === paramName) return props[p];
-        }
-    }
-    return null;
-}
-
-function acBisect(trackIndex) {
-    var seq = acSeq();
-    if (!seq) return acFail("No sequence is open.");
-    if (trackIndex < 0 || trackIndex >= seq.videoTracks.numTracks)
-        return acFail("Track V" + (trackIndex + 1) + " does not exist.");
-    if (!new File(AC_BISECT_MOGRT).exists)
-        return acFail("Bold Web Caption.mogrt not found.");
-
-    acClearTrack(trackIndex);
-    var L = [];
-    var labels = ["A untouched", "B text only", "C text+position", "D text+scale"];
-
-    for (var i = 0; i < 4; i++) {
-        var item = null;
-        try { item = seq.importMGT(AC_BISECT_MOGRT, acTicks(i * 3), trackIndex, 0); }
-        catch (e) { L.push(labels[i] + ": importMGT threw " + e.toString()); continue; }
-        if (!item) { L.push(labels[i] + ": importMGT returned nothing"); continue; }
-
-        if (i >= 1) {
-            var tp = acBisectFindParam(item, "AE.ADBE Text", "Source Text");
-            if (!tp) { L.push(labels[i] + ": no Source Text param"); continue; }
-            try { tp.setValue(labels[i], true); }
-            catch (e) { L.push(labels[i] + ": setValue threw " + e.toString()); continue; }
-        }
-        if (i === 2) {
-            var pp = acBisectFindParam(item, "AE.ADBE Graphic Group", "Position");
-            try { pp.setValue([0.5, 0.78], true); L.push(labels[i] + ": position set"); }
-            catch (e) { L.push(labels[i] + ": position threw " + e.toString()); }
-        }
-        if (i === 3) {
-            var sp = acBisectFindParam(item, "AE.ADBE Graphic Group", "Scale");
-            try { sp.setValue(200, true); L.push(labels[i] + ": scale set"); }
-            catch (e) { L.push(labels[i] + ": scale threw " + e.toString()); }
-        }
-        if (i < 2) L.push(labels[i] + ": placed");
-    }
-
-    L.push("NOW SCRUB V" + (trackIndex + 1) + " at 0s, 3s, 6s, 9s and say which are VISIBLE");
-    return '{"ok":true,"report":"' + acEsc(L.join(" | ")) + '"}';
 }
 
 /* ---- diagnosis ----------------------------------------------------------- */

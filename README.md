@@ -51,8 +51,10 @@ there.
 
 ### 2. Create the environment
 
-The panel launches `.venv/Scripts/python.exe` directly, so the venv must be at `.venv` inside the
-project folder.
+The panel launches `.venv/Scripts/pythonw.exe` directly, so the venv must be at `.venv` inside the
+project folder. (`pythonw.exe`, not `python.exe`: the console-subsystem build would open a console
+window on every run, and that window takes the foreground — which throws you out of Premiere.
+Any standard `venv` or `uv venv` creates both.)
 
 ```bash
 uv venv --python 3.12
@@ -113,13 +115,20 @@ Open a sequence, open the panel, and set:
 | **Case** | `UPPERCASE`, `Sentence case`, or exactly as transcribed. |
 | **Template** | One of Premiere's own 10 built-in caption templates. |
 | **Font** | Any installed font family. See [Known limitations](#known-limitations). |
+| **Size** | Caption size as a percent of frame height, so one setting reads the same at any resolution. |
+| **Vertical / Horizontal** | Fine trims around the template's own position. At `stock` the panel writes no position at all. |
+
+**Preview at playhead** places a single caption at the playhead using the current settings and
+updates it as you move a slider. Premiere renders it, so it cannot misrepresent what **Generate**
+will produce. It lives on the owned track and is cleared by the next placement.
 
 Hit **Generate captions**. A 45-second clip takes roughly 20 seconds end to end. The `.srt` is
 written next to your `.prproj`; every temporary file is deleted afterwards, on success and on
 failure alike.
 
-To restyle captions after placing them, select the whole caption track and use **Essential
-Graphics** — the panel deliberately does not write styling. See below for why.
+Captions are sized for your sequence automatically — caption size is a percent of frame height, so
+one setting reads the same on 1080×1920, 1920×1080 or 4K. To change anything else after placing,
+select the whole caption track and use **Essential Graphics**.
 
 ### Command line
 
@@ -139,8 +148,9 @@ acRenderAudio()       sequence audio -> temp WAV   (or the selected clip directl
 tools/transcribe.py   faster-whisper large-v3, word-level timings
 tools/chunk.py        words -> chunks (word / phrase / line  x  upper / sentence / asis)
                       -> writes the .srt, the one lasting deliverable
-tools/make_mogrt.py   one .mogrt per caption, with text + duration + font baked
-                      into definition.json
+tools/style_mogrt.py  one .mogrt per caption, in a single pass: text + duration
+                      into definition.json, position/scale into the graphic XML,
+                      font/size into the style sheet
 acPlace()             importMGT each one onto the owned track — placement only
 js/main.js            deletes the temp workdir on success and on failure
 ```
@@ -161,17 +171,26 @@ Numbers from an RTX 3070 Ti, on a real 44.9-second clip scored against a written
 
 ## Known limitations
 
-- **The Font dropdown is unproven.** The font is written into every template
-  (`fonteditinfo.fontEditValue` and `capPropFontEdit`) and is verifiably present in the generated
-  file, but nothing confirms Premiere honours it. It may silently do nothing.
-- **No size or position controls.** Writing transform values onto a placed graphic was implicated
-  in a class of bug that made captions render blank, and has not been cleared. Style through
-  Essential Graphics instead.
-- **The built-in templates are 1920×1080.** On a vertical sequence they are placed correctly but
-  sized for landscape. Authoring your own `.mogrt` is the real fix.
-- **No live preview.** The panel used to render one, but Premiere now draws the captions from its
-  own template — so a preview drawn by anything else would be a picture of a different renderer.
-  The markup is still there, hidden.
+- **An unknown font silently falls back.** Premiere renders a graphic whose font name it cannot
+  resolve using a default face, with no error anywhere. The panel therefore reads the PostScript
+  name out of the font file itself rather than guessing it from the family name — but if you hand
+  the tooling a name directly, a wrong one will look like it worked.
+- **The position sliders are deliberately narrow.** Adobe's templates already place the caption
+  correctly, and the vertical range stops at 0.62 because 0.64 renders only the top edge of the
+  text and 0.66 is off frame entirely. They are a trim, not a free placement control, and at
+  `stock` the panel writes no position at all.
+- **A font that cannot be measured leaves the size alone.** Caption length is chosen by measuring
+  real glyph widths against the template's text box. If the chosen face cannot be read (Symbol,
+  Webdings and Wingdings have no usable character map), the panel writes neither the font nor the
+  size and the template renders exactly as Adobe shipped it — and says so in the log. It will not
+  bake a size it cannot check, because text wider than the box is silently clipped, not wrapped.
+- **The built-in templates are composed at 1920×1080** and Premiere fits that composition to your
+  sequence. Rebuilding the composition to the sequence's real size was tried and **reverted** — it
+  broke rendering outright. Authoring your own `.mogrt` at your sequence's size is the real fix for
+  *look*.
+- **Word timings are corrected against the audio.** Whisper reports the first word after a pause
+  starting up to 0.9 s early — its start lands in the back of the pause. The panel detects real
+  speech boundaries and holds those word starts back, before captions are grouped.
 - **Premiere 14.x only.** Later versions moved the caption APIs; this panel does not attempt to
   support them.
 
@@ -195,10 +214,12 @@ jsx/host.jsx                ExtendScript: context, audio export, track ownership
 tools/run_job.py            one entry point: media in, manifest + .srt out
 tools/transcribe.py         ffmpeg -> faster-whisper, word timings
 tools/chunk.py              chunking and SRT writing
-tools/make_mogrt.py         bakes text / duration / font into a .mogrt
-tools/list_fonts.py         font families -> file paths, from the Windows registry
+tools/style_mogrt.py        the bake layer: everything a .mogrt carries
+tools/style_matrix.py       diagnostic strip, one variable per caption
+tools/list_fonts.py         font families -> paths + PostScript names (registry + sfnt)
 tools/check_jsx.py          ES3 linter for host.jsx
-tools/render_captions.py    PIL caption renderer (dormant overlay path)
+tools/check_style_mogrt.py  self-check for the bake layer, no fixtures needed
+tools/check_panel_args.py   checks main.js spawns Python with flags Python accepts
 tools/fetch_model.py        model download into models/
 ```
 
@@ -213,7 +234,18 @@ Things that cost real time here, kept short:
   word there. Run the linter after any host edit — a checker running a newer language than the
   target is not a checker:
   ```bash
-  .venv\Scripts\python.exe tools\check_jsx.py jsx\host.jsx
+  .venv\Scripts\python.exe tools\check_all.py
+```
+- **`js/main.js` builds each Python command line by hand**, and argparse exits 2 on an unknown
+  flag — which surfaces as a bare exit code the panel cannot explain. After changing either side:
+  ```bash
+  .venv\Scripts\python.exe tools\check_panel_args.py
+  ```
+- **The bake layer rewrites a zip inside a zip inside a gzip, and every failure mode is silent** —
+  the file still parses, still reads back what you wrote, and the caption renders blank or wrong.
+  After any change to `style_mogrt.py`:
+  ```bash
+  .venv\Scripts\python.exe tools\check_style_mogrt.py
   ```
 - **Never call `setValue` on a `Source Text` property.** It does not throw, `getValue()` reads your
   string back, and the graphic then renders blank. It is a structured text document, not a string.

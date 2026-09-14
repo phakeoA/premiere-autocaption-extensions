@@ -31,6 +31,13 @@ PRESETS = {
     "line":   {"max_words": 8, "max_chars": 42},
 }
 
+# `max_chars` above is a FALLBACK, used only when nothing has measured the real
+# font. It is not a property of captions: 24 characters is what Arial Black
+# happens to fit at the stock 105 px, and a condensed face at the same size fits
+# more than twice that. The pipeline passes a measured predicate instead --
+# font_metrics.LineBudget, which knows the template's actual box and the size
+# being baked. See 01_traps.md SS34.
+
 # A chunk must not END on one of these. "...ALL OVER MY" / "...MET ME AT A"
 # reads as a sentence cut off mid-thought; the eye expects the noun that follows.
 # Pushing the dangling word into the next chunk fixes it at no cost.
@@ -57,9 +64,37 @@ def strip_punct(text, keep_question=True):
     return TRAILING_PUNCT.sub("", text)
 
 
+def _render(group, case, strip):
+    """The EXACT string this group will become on screen.
+
+    🔻 Case and punctuation are applied HERE, not at the end, because the width
+    budget measures this string. Measuring the raw transcript instead was wrong by
+    a wide margin: 'into the store' fits a 1783 px box at 205 px Arial Black and
+    'INTO THE STORE' -- which is what actually renders in the default upper case --
+    is 2005 px and truncates. One function produces the string that is both
+    measured and shipped, so the two cannot drift apart.
+    """
+    text = " ".join(w["w"] for w in group)
+    if strip:
+        text = strip_punct(text)
+    return apply_case(text, case)
+
+
 def chunk_words(words, mode="phrase", case="upper", strip=True,
-                max_gap=0.40, min_dur=0.25, hold_max=0.50):
+                max_gap=0.40, min_dur=0.25, hold_max=0.50, fits=None):
     """Group `words` into chunks.
+
+    fits     `text -> bool`: may this be one caption? Defaults to the mode's
+             `max_chars`, but the pipeline passes a font_metrics.LineBudget that
+             measures the real string in the real font against the template's
+             real box.
+
+             🔻 EVERY pass below consults it. That is the fix, not a detail: the
+             cap used to be applied only while accumulating words, so the two
+             rebalancing passes that follow could -- and did -- hand back chunks
+             far over budget. The merge pass had no length check whatsoever, so
+             a run of brief groups could concatenate without limit. Both produced
+             captions that Premiere then truncated, at any font size.
 
     max_gap  a pause longer than this forces a break -- captions should not span
              a silence, or they appear to lag the speech.
@@ -71,17 +106,22 @@ def chunk_words(words, mode="phrase", case="upper", strip=True,
     if mode not in PRESETS:
         raise ValueError("unknown mode %r" % mode)
     cfg = PRESETS[mode]
+    if fits is None:
+        limit = cfg["max_chars"]
+        fits = lambda text: len(text) <= limit      # noqa: E731
 
-    # Work in word-lists throughout; render text only at the very end, so the
+    def render(group):
+        return _render(group, case, strip)
+
+    # Work in word-lists throughout; render text only to test and to emit, so the
     # rebalancing passes below can move words between chunks.
     groups, cur = [], []
     for w in words:
         if cur:
             gap = w["t0"] - cur[-1]["t1"]
-            would = " ".join(x["w"] for x in cur) + " " + w["w"]
             if (gap > max_gap
                     or len(cur) >= cfg["max_words"]
-                    or len(would) > cfg["max_chars"]
+                    or not fits(render(cur + [w]))
                     or SENTENCE_END.search(cur[-1]["w"])):
                 groups.append(cur)
                 cur = []
@@ -89,13 +129,16 @@ def chunk_words(words, mode="phrase", case="upper", strip=True,
     if cur:
         groups.append(cur)
 
-    # Merge groups too brief to read into the following one.
+    # Merge groups too brief to read into the following one -- but only when the
+    # result is still a caption that fits. A chunk that is too short to read is a
+    # smaller defect than one that is cut off.
     if mode != "word":
         merged = []
         for g in groups:
             if merged and (g[-1]["t1"] - g[0]["t0"]) < min_dur:
                 prev = merged[-1]
-                if g[0]["t0"] - prev[-1]["t1"] <= max_gap:
+                if (g[0]["t0"] - prev[-1]["t1"] <= max_gap
+                        and fits(render(prev + g))):
                     prev.extend(g)
                     continue
             merged.append(g)
@@ -106,23 +149,31 @@ def chunk_words(words, mode="phrase", case="upper", strip=True,
     if mode != "word":
         for i in range(len(groups) - 1):
             g, nxt = groups[i], groups[i + 1]
-            # Allow a small overflow on the receiving chunk -- one extra word
-            # reads far better than a dangling "A" -- but do not let it run away.
+            # One extra word reads far better than a dangling "A" -- but the
+            # receiving chunk still has to fit, or fixing the tail of one caption
+            # truncates the next one.
+            # ⛔ Never drag a word across a full stop. The accumulate pass breaks
+            # on SENTENCE_END precisely so a caption does not read as two
+            # sentences jammed together -- and this pass was undoing that break,
+            # because it strips punctuation before the WEAK_TAIL lookup and so
+            # treats "is." as the weak word "is". Measured: "yes it really" /
+            # "is. no way", which both carries the period into the middle of a
+            # caption and brings that caption up during the previous sentence.
+            # A dangling "the" is worth moving; a sentence's own last word is not.
             while (len(g) > 1
+                   and not SENTENCE_END.search(g[-1]["w"])
                    and g[-1]["w"].lower().strip(".,!?;:\"'") in WEAK_TAIL
                    and len(nxt) <= cfg["max_words"] + 1
-                   and nxt[0]["t0"] - g[-1]["t1"] <= max_gap):
+                   and nxt[0]["t0"] - g[-1]["t1"] <= max_gap
+                   and fits(render([g[-1]] + nxt))):
                 nxt.insert(0, g.pop())
 
     out = []
     for g in groups:
         if not g:
             continue
-        text = " ".join(w["w"] for w in g)
-        if strip:
-            text = strip_punct(text)
         out.append({
-            "text": apply_case(text, case),
+            "text": render(g),
             "t0": g[0]["t0"],
             "t1": g[-1]["t1"],
             "n": len(g),
