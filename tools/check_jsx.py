@@ -35,9 +35,13 @@ def _blank(text):
     return "".join(ch if ch == "\n" else " " for ch in text)
 
 
-def strip_noise(src):
+def strip_noise(src, keep_strings=False):
     """Blank out comments, strings and regex literals, preserving line count so
-    reported line numbers stay true."""
+    reported line numbers stay true.
+
+    keep_strings=True blanks only comments and regexes: for a scan that must
+    see string LITERALS (check_pop.py looks for "Source Text") but must not be
+    tripped by prose that merely mentions a name."""
     out = []
     i, n = 0, len(src)
     prev_significant = "\n"
@@ -78,7 +82,7 @@ def strip_noise(src):
             while j < n and src[j] != c:
                 j += 2 if src[j] == "\\" else 1
             j = min(j + 1, n)
-            out.append(_blank(src[i:j])); i = j
+            out.append(src[i:j] if keep_strings else _blank(src[i:j])); i = j
             prev_significant = "x"                    # a string is a value
         else:
             out.append(c); i += 1

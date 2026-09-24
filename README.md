@@ -137,6 +137,42 @@ Captions are sized for your sequence automatically — caption size is a percent
 one setting reads the same on 1080×1920, 1920×1080 or 4K. To change anything else after placing,
 select the whole caption track and use **Essential Graphics**.
 
+### Existing captions: resize and pop-in
+
+The **Existing captions** section works on captions that are *already placed*. Most likely you
+have already fixed them by hand, so it never re-bakes, re-places or clears anything. It changes
+only each clip's **Motion** Scale and Position. The text is never read or written.
+
+| Control | What it does |
+|---|---|
+| **Captions on** | The track to work on. Nothing on it is cleared, moved or retyped. |
+| **Centre** | Where the middle of your captions sits, as % of the frame height from the top. Captions shrink toward this point and pop out of it. |
+| **Scale** | How big the captions on this track are, as % of the size they were generated at. It shows their current size whenever the track is read. |
+| **Length** | How long the pop takes, in seconds (0.20 s = 6 frames at 29.97). |
+| **Bounce** | How far past full size the caption overshoots before settling. 0 gives a plain ease-in. |
+
+**Resizing.** Move **Scale** and press **Resize every caption**. Each caption shrinks (or grows)
+about its own middle, so none of them moves. A pop already on a caption is resized with it. To
+undo, set Scale back to 100 and press it again. Pressing it twice at the same value changes
+nothing. A caption you sized on its own keeps its proportion to the rest. Scale above 100 can
+look slightly soft, because Motion enlarges the rendered image, not the text.
+
+**Pop-in.** Each caption grows in from about half size, overshoots slightly and settles, over its
+first few frames.
+
+1. Park the playhead on a caption and press **Test at playhead**. Only that caption gets the pop.
+   Scrub it. If it grows out of its own middle, **Centre** is right. If it grows from above or
+   below its middle, move **Centre** and the test replays by itself.
+2. Press **Pop every caption**.
+3. **Remove** takes the pop off every caption on the track, back to exactly how it was.
+
+Premiere offers no script access to where a caption sits on screen, which is why **Centre** is a
+setting and not a calculation. The panel remembers it, so you set it once per template and frame
+shape, and the pop test is how you check it. The pop leaves alone any caption that already has
+Scale or Position keyframes of its own, and lists it in the log. It also skips a caption shorter
+than three frames. The resize does include such captions: it scales every keyframe about the same point, so
+their animation keeps its shape. A caption you moved on its own keeps its own pivot in both.
+
 ### Command line
 
 The Python half runs standalone, without Premiere:
@@ -198,6 +234,11 @@ Numbers from an RTX 3070 Ti, on a real 44.9-second clip scored against a written
 - **Word timings are corrected against the audio.** Whisper reports the first word after a pause
   starting up to 0.9 s early — its start lands in the back of the pause. The panel detects real
   speech boundaries and holds those word starts back, before captions are grouped.
+- **Pop-in scales the rendered frame, not the vector text.** It animates the clip's Motion
+  effect, which rasterises first, so the text may look a touch soft on the two or three frames
+  where it overshoots past 100%. It is back to full sharpness once the pop settles.
+- **Undo pop-in with Remove, not Ctrl+Z.** Premiere records every keyframe as its own undo
+  step, so one run leaves hundreds of them. **Remove** reverses the whole run in one click.
 - **Premiere 14.x only.** Later versions moved the caption APIs; this panel does not attempt to
   support them.
 
@@ -227,6 +268,9 @@ tools/list_fonts.py         font families -> paths + PostScript names (registry 
 tools/check_jsx.py          ES3 linter for host.jsx
 tools/check_style_mogrt.py  self-check for the bake layer, no fixtures needed
 tools/check_panel_args.py   checks main.js spawns Python with flags Python accepts
+tools/check_pop.py          runs the resize and pop-in code under Windows' own ES3 engine
+                            (JScript), against a mock Premiere, and fences it off from text
+                            and clips
 tools/fetch_model.py        model download into models/
 ```
 

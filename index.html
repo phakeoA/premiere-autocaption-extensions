@@ -37,6 +37,21 @@
     font-size: 10px; font-weight: 700; letter-spacing: .06em;
     text-transform: uppercase; color: var(--label);
   }
+  /* A section break, in the title's own colours so it adds no contrast pair:
+     --label on --bg and the --rule line are both already measured. */
+  h2 {
+    margin: 12px 0 2px; padding-top: 9px;
+    border-top: 1px solid var(--rule);
+    font-size: 10px; font-weight: 700; letter-spacing: .06em;
+    text-transform: uppercase; color: var(--label);
+  }
+  h2 + .hint { margin: 0 0 7px; }
+  /* A sub-section inside one: the same small caps, without the rule. */
+  .sub {
+    margin: 11px 0 5px;
+    font-size: 10px; font-weight: 700; letter-spacing: .06em;
+    text-transform: uppercase; color: var(--label);
+  }
 
   /* Label-left / control-right is Adobe's own form rhythm. Stacks when docked
      narrow so nothing overflows sideways. */
@@ -180,6 +195,7 @@
   .rowend { display: flex; margin-top: 7px; }
   .rowend button { flex: 1; }
   .rowend > button + button { margin-left: 5px; }
+  button.wide { margin-top: 5px; }
 
 
   #go {
@@ -332,6 +348,71 @@
     <button id="reset" title="Return every style control to its default: size, the outline and its thickness, and both position trims.">Reset</button>
   </div>
   <button id="bisect" title="Places 9 captions on the chosen track, one every 3 seconds, each adding exactly one variable. Scrub them: the first one that misbehaves names the cause. With the outline on, it places the outline strip instead - widths and both draw orders. Each strip has its own deliberately-broken cell, and the log says which one and what it should look like - read that line before reading the strip.">Diagnostics: place style matrix</button>
+
+  <!-- EXISTING CAPTIONS: resize and pop-in, for captions ALREADY on a track --
+       typically ones already fixed by hand. Both work on each clip's Motion
+       (Scale + Position) and never touch the text, never clear the track
+       (jsx/host.jsx acResizeApply / acPopApply).
+       CENTRE is shared by both, and is a control rather than a calculation
+       because Premiere exposes no bounding box: where a caption's middle sits
+       on screen cannot be read by a script, and every attempt to derive that
+       geometry from the template file has failed (01_traps.md 25-29). Pop's
+       Test checks it by eye; the resize then shrinks toward the same point. -->
+  <h2>Existing captions</h2>
+  <div class="hint">Changes captions already on a track. The text is never touched.</div>
+  <div class="field">
+    <label for="popTrack">Captions on</label>
+    <select id="popTrack" title="The track whose captions get resized or popped. Nothing on it is cleared, moved or retyped."></select>
+  </div>
+  <div class="field">
+    <label for="popCentre" title="Where the middle of your captions sits, as a % of the frame height from the top. Captions shrink toward this point, and pop out of it.">Centre</label>
+    <div class="slider" title="Where the middle of your captions sits, as a % of the frame height from the top. Captions shrink toward this point and pop out of it. Pop-in's Test checks it: if the caption grows from above or below its own middle, move this and the test re-plays by itself.">
+      <input type="range" id="popCentre" min="40" max="95" step="0.5" value="80">
+      <input type="number" id="popCentreNum" min="40" max="95" step="0.5" value="80"
+             aria-label="Caption centre, percent of the frame height from the top">
+      <button class="revert" id="popCentreReset" disabled title="Back to 80%">&#8635;</button>
+    </div>
+  </div>
+
+  <!-- SCALE is read FROM the track whenever the track is read, so it states
+       the size the captions are. Moving it does nothing until Resize.
+       Labelled Scale, not Size: the panel already has a Size above (the size
+       NEW captions are baked at), and Scale is Premiere's own word for this. -->
+  <div class="field">
+    <label for="capSize">Scale</label>
+    <div class="slider" title="How big the captions on this track are, as a % of the size they were generated at. Move it, then press Resize.">
+      <input type="range" id="capSize" min="20" max="150" step="1" value="100">
+      <input type="number" id="capSizeNum" min="20" max="150" step="1" value="100"
+             aria-label="Caption size, percent of the size they were generated at">
+      <button class="revert" id="capSizeReset" disabled title="Back to 100%: the size they were generated at. Press Resize to apply.">&#8635;</button>
+    </div>
+  </div>
+  <button id="resizeAll" class="wide" title="Resizes every caption on this track to the Size above, each about its own middle, so none of them moves. A pop already on a caption is resized with it. Set 100 and press again to undo.">Resize every caption</button>
+
+  <div class="sub">Pop-in</div>
+  <div class="field">
+    <label for="popLen">Length</label>
+    <div class="slider">
+      <input type="range" id="popLen" min="0.1" max="0.5" step="0.01" value="0.2">
+      <input type="number" id="popLenNum" min="0.1" max="0.5" step="0.01" value="0.2"
+             aria-label="Pop length, seconds">
+      <button class="revert" id="popLenReset" disabled title="Back to 0.20 s">&#8635;</button>
+    </div>
+  </div>
+  <div class="field">
+    <label for="popBounce">Bounce</label>
+    <div class="slider">
+      <input type="range" id="popBounce" min="0" max="30" step="1" value="10">
+      <input type="number" id="popBounceNum" min="0" max="30" step="1" value="10"
+             aria-label="Bounce, percent the caption overshoots before settling">
+      <button class="revert" id="popBounceReset" disabled title="Back to 10%: the caption overshoots to 110% and settles">&#8635;</button>
+    </div>
+  </div>
+  <div class="rowend">
+    <button id="popTest" title="Pops only the caption under the playhead, so you can scrub it before every caption gets it. While it is live, moving Length, Bounce or Centre re-plays it.">Test at playhead</button>
+    <button id="popRemove" title="Takes the pop off every caption on this track, putting each back exactly as it was. Captions with keyframes of their own are left alone.">Remove</button>
+  </div>
+  <button id="popAll" class="wide" title="Pops every caption on this track. Captions that already have Scale or Position keyframes of their own are left alone and listed in the log.">Pop every caption</button>
   <div id="bar"><div id="fill"></div></div>
   <div id="status"></div>
   <div class="hint" id="hint"></div>

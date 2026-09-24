@@ -131,7 +131,8 @@ function setBusy(state) {
   $('go').disabled = state;
   $('go').textContent = state ? 'Working...' : 'Generate captions';
   var ids = ['source', 'track', 'mode', 'case', 'template', 'font',
-             'stroke', 'preview', 'reset'];
+             'stroke', 'preview', 'reset',
+             'popTrack', 'popTest', 'popAll', 'popRemove', 'resizeAll'];
   for (var i = 0; i < ids.length; i++) $(ids[i]).disabled = state;
   /* Set LAST of the two. This loop walks a hand-written id list, and a name that
      is not in index.html throws here -- with `busy` already true if it were set
@@ -194,6 +195,31 @@ var CONTROLS = [
     flag: '--x',          def: 0.5,  dp: 3, send: 'default' }
 ];
 
+/* The POP-IN controls. Same row shape as CONTROLS, so they get the same typed
+   field, revert button and derived enabled state for free -- and
+   check_panel_args.py checks their slider/field/default agreement the same way.
+   They are a SEPARATE table because they are never command-line flags:
+   styleArgs() walks CONTROLS only, and these feed host.jsx's acPopApply().
+   `pop: true` routes a change to the pop test instead of the caption preview. */
+var POP_CONTROLS = [
+  { id: 'popLen',    num: 'popLenNum',    reset: 'popLenReset',
+    def: 0.2, dp: 2, send: 'always', pop: true },
+  { id: 'popBounce', num: 'popBounceNum', reset: 'popBounceReset',
+    def: 10,  dp: 0, send: 'always', pop: true },
+  { id: 'popCentre', num: 'popCentreNum', reset: 'popCentreReset',
+    def: 80,  dp: 1, send: 'always', pop: true }
+];
+/* RESIZE, for the same captions. Its own table because it behaves differently
+   from both others: a move applies nothing (resizing every caption on every
+   drag would be hundreds of writes, and hundreds of undo steps, per second),
+   and it is not remembered -- the slider is set FROM the track whenever the
+   track is read, so it always states the size the captions actually are. */
+var SIZE_CONTROLS = [
+  { id: 'capSize', num: 'capSizeNum', reset: 'capSizeReset',
+    def: 100, dp: 0, send: 'always', size: true }
+];
+var ALL_CONTROLS = CONTROLS.concat(POP_CONTROLS, SIZE_CONTROLS);
+
 function controlValue(c) { return parseFloat($(c.id).value); }
 function atDefault(c) { return controlValue(c) === c.def; }
 function strokeOn() { return $('stroke').checked; }
@@ -228,8 +254,8 @@ function styleArgs() {
    enabled in a state neither of them meant, which is exactly what happened when
    setBusy and the checkbox handler each set the thickness slider themselves. */
 function renderControls() {
-  for (var i = 0; i < CONTROLS.length; i++) {
-    var c = CONTROLS[i];
+  for (var i = 0; i < ALL_CONTROLS.length; i++) {
+    var c = ALL_CONTROLS[i];
     var v = controlValue(c);
     var dead = busy || (c.send === 'stroke' && !strokeOn());
     $(c.id).disabled = dead;
@@ -261,7 +287,15 @@ function applyTyped(c) {
   if (isNaN(v)) return;
   var lo = parseFloat($(c.id).min), hi = parseFloat($(c.id).max);
   $(c.id).value = Math.max(lo, Math.min(hi, v));
-  schedulePreview();
+  changed(c);
+}
+
+/* A style control re-bakes the preview clip; a pop control re-plays the pop
+   test. Each only if one is live -- neither ever starts on a slider move. The
+   size control does nothing until its button is pressed. */
+function changed(c) {
+  if (c.pop) { savePop(); schedulePopTest(); }
+  else if (!c.size) schedulePreview();
 }
 
 /* Put the control's REAL value back in its field, whether or not it is focused,
@@ -274,7 +308,7 @@ function showTypedValue(c) {
 function resetControl(c) {
   $(c.id).value = c.def;
   renderControls();
-  schedulePreview();
+  changed(c);
 }
 
 function resetSliders() {
@@ -303,6 +337,8 @@ function loadContext() {
         (c.tracks[i].clips ? ' (' + c.tracks[i].clips + ' clips, will be cleared)' : ' (empty)');
       track.appendChild(o);
     }
+    fillPopTracks(c.tracks);
+    readTrackSize();
 
     say('Sequence "' + c.sequence + '", ' + c.width + 'x' + c.height +
         ', ' + c.fps.toFixed(2) + ' fps');
@@ -476,6 +512,409 @@ function placePreview() {
   });
 }
 
+/* ---- pop-in: animate captions ALREADY on a track ------------------------- *
+
+   For captions that are already placed and, usually, already corrected by
+   hand -- so this never re-bakes, re-places or clears anything. It only
+   keyframes each clip's Motion effect; host.jsx acPopApply() has the
+   mechanism and the reasons.
+
+   The one number a script cannot read is where on screen a caption's middle
+   is: Premiere exposes no bounding box, and 01_traps.md 25-29 is a long record
+   of that geometry defeating every attempt to work it out from the template
+   file. So it is a CONTROL, not a calculation, and "Test at playhead" pops one
+   caption so the answer is checked by eye before every caption gets it.
+   Moving a pop slider while a test is live re-plays it, like the preview.
+
+   ⚠️ The pivot is sent as an OFFSET from the track's typical resting Motion
+   position (the median), not per clip. A caption moved on its own through
+   Motion keeps its own resting position, so its pivot moves with it. */
+
+var POP_BATCH = 8;          // clips per evalScript, so the bar moves and
+                            // Premiere is never frozen for one long call
+var popTestAt = null;       // {track, start} of the caption under test
+var popTimer = null;
+
+function popControl(id) {
+  for (var i = 0; i < POP_CONTROLS.length; i++) {
+    if (POP_CONTROLS[i].id === id) return POP_CONTROLS[i];
+  }
+  return null;
+}
+
+/* How far past a clip's head a key may sit and still count as a pop's.
+   Derived from the Length slider's own maximum, so re-popping at any length
+   recognises every earlier pop -- and any key beyond it is someone's own
+   animation, which is left alone. */
+function popWindow() {
+  return parseFloat($('popLen').max) + 0.1;
+}
+
+/* Remembered between sessions: the Centre value is a one-time calibration per
+   template and frame shape, and re-finding it every time the panel opens would
+   be the repetitive work this feature exists to remove. Wrapped, because
+   storage can be unavailable and the panel must still work without it. */
+function savePop() {
+  try {
+    var s = { track: $('popTrack').value };
+    for (var i = 0; i < POP_CONTROLS.length; i++) {
+      s[POP_CONTROLS[i].id] = controlValue(POP_CONTROLS[i]);
+    }
+    localStorage.setItem('autocaption.pop', JSON.stringify(s));
+  } catch (e) {}
+}
+
+function loadPop() {
+  try { return JSON.parse(localStorage.getItem('autocaption.pop')) || {}; }
+  catch (e) { return {}; }
+}
+
+function restorePop() {
+  var s = loadPop();
+  for (var i = 0; i < POP_CONTROLS.length; i++) {
+    var c = POP_CONTROLS[i], v = parseFloat(s[c.id]);
+    if (isNaN(v)) continue;
+    var lo = parseFloat($(c.id).min), hi = parseFloat($(c.id).max);
+    $(c.id).value = Math.max(lo, Math.min(hi, v));
+  }
+}
+
+/* No "will be cleared" here, unlike the Track list: this never clears a track,
+   and the word beside the track holding your finished captions would read as
+   a threat. Defaults to the last track used, else the highest one that holds
+   anything -- captions sit on top. */
+function fillPopTracks(tracks) {
+  var sel = $('popTrack');
+  var keep = sel.value || loadPop().track;
+  sel.innerHTML = '';
+  var fallback = null;
+  for (var i = tracks.length - 1; i >= 0; i--) {
+    var o = document.createElement('option');
+    o.value = tracks[i].index;
+    o.textContent = tracks[i].name + ' (' + tracks[i].clips + ' clip' +
+                    (tracks[i].clips === 1 ? '' : 's') + ')';
+    sel.appendChild(o);
+    if (fallback === null && tracks[i].clips) fallback = String(tracks[i].index);
+  }
+  var has = false;
+  for (var k = 0; k < sel.options.length; k++) {
+    if (sel.options[k].value === String(keep)) has = true;
+  }
+  if (has) sel.value = String(keep);
+  else if (fallback !== null) sel.value = fallback;
+}
+
+function popScan(t) {
+  return host('acPopScan(' + t + ', ' + popWindow() + ')').then(function (s) {
+    if (!s.ok) throw new Error(s.error);
+    return s;
+  });
+}
+
+function median(xs) {
+  var s = xs.slice().sort(function (a, b) { return a - b; });
+  var m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+
+/* The settings for acPopApply, from the sliders and one scan of the track.
+   Length is sent in FRAMES of this sequence, so 0.20 s is 6 keys at 29.97 and
+   12 at 59.94 -- the same duration at any frame rate. */
+function popSpec(scan) {
+  var ys = [];
+  for (var i = 0; i < scan.clips.length; i++) {
+    var c = scan.clips[i];
+    if (c.y !== null && c.y !== undefined && !c.why) ys.push(c.y);
+  }
+  var rest = ys.length ? median(ys) : 0.5;
+  var centre = controlValue(popControl('popCentre')) / 100;
+  return {
+    frames: Math.max(2, Math.round(controlValue(popControl('popLen')) * scan.fps)),
+    bounce: controlValue(popControl('popBounce')) / 100,
+    d: centre - rest,
+    win: popWindow(),
+    rest: rest
+  };
+}
+
+/* What a scan found, said once in plain terms. The first clip's in-point is
+   printed on purpose: it is the time base every key is written in, and a
+   wrong one is invisible any other way (host.jsx, above acPopApply). */
+function popDescribe(scan, spec) {
+  var first = null;
+  for (var i = 0; i < scan.clips.length && !first; i++) {
+    if (!scan.clips[i].why) first = scan.clips[i];
+  }
+  // A null here is a value the host could not read -- printed as '?' rather
+  // than thrown on, because this line exists to REPORT what came back.
+  var fmt = function (v, k, dp) { return v === null ? '?' : (v * k).toFixed(dp); };
+  if (first) {
+    say(scan.track + ': key times from in-point ' + fmt(first.inPoint, 1, 3) +
+        's; resting Motion ' + fmt(first.x, 100, 1) + '% / ' +
+        fmt(first.y, 100, 1) + '%, scale ' + fmt(first.scale, 1, 1));
+  }
+  say('pop: ' + spec.frames + ' frames, ' + Math.round(spec.bounce * 100) +
+      '% bounce, growing from ' + ((spec.rest + spec.d) * 100).toFixed(1) +
+      '% down the frame');
+}
+
+/* Send `clips` through `fn` (apply or remove) in batches, one after another.
+   Stops at the first batch the host refuses outright -- see acPopApply. */
+function popBatches(t, clips, call) {
+  var total = { done: 0, keys: 0, skipped: [] };
+  var chain = Promise.resolve();
+  var batches = Math.ceil(clips.length / POP_BATCH);
+  for (var b = 0; b < batches; b++) {
+    (function (b) {
+      chain = chain.then(function () {
+        if (batches > 1) setProgress(Math.round(100 * b / batches));
+        var part = clips.slice(b * POP_BATCH, (b + 1) * POP_BATCH);
+        var items = JSON.stringify(part.map(function (c) { return [c.i, c.start]; }));
+        return call(items).then(function (r) {
+          if (!r.ok) throw new Error(r.error);
+          total.done += r.done;
+          total.keys += r.keys || 0;
+          for (var i = 0; i < r.skipped.length; i++) total.skipped.push(r.skipped[i]);
+        });
+      });
+    })(b);
+  }
+  return chain.then(function () { return total; });
+}
+
+function popApplyTo(t, clips, spec) {
+  var arg = JSON.stringify({ frames: spec.frames, bounce: spec.bounce,
+                             d: spec.d, win: spec.win });
+  return popBatches(t, clips, function (items) {
+    return host('acPopApply(' + t + ', ' + items + ', ' + arg + ')');
+  });
+}
+
+/* Grouped, so 30 clips skipped for one reason read as one line, not thirty. */
+function saySkipped(skipped) {
+  var by = {};
+  for (var i = 0; i < skipped.length; i++) {
+    var w = skipped[i].why;
+    (by[w] = by[w] || []).push('#' + (skipped[i].i + 1));
+  }
+  for (var why in by) {
+    say('  left alone, ' + why + ': ' + by[why].slice(0, 12).join(' ') +
+        (by[why].length > 12 ? ' +' + (by[why].length - 12) + ' more' : ''), 'bad');
+  }
+}
+
+function popFailed(e) {
+  setProgress(null);
+  setStatus(e.message, 'err');
+  say(e.message, 'bad');
+}
+
+function dropPopTest() {
+  popTestAt = null;
+  if (popTimer) { clearTimeout(popTimer); popTimer = null; }
+}
+
+function schedulePopTest() {
+  if (!popTestAt) return;
+  if (popTimer) clearTimeout(popTimer);
+  popTimer = setTimeout(function () { popTimer = null; runPopTest(null); }, 300);
+}
+
+/* Pop ONE caption: the one under the playhead (`at` in seconds), or -- when
+   `at` is null -- the one already under test, found again by its start time. */
+function runPopTest(at) {
+  if (busy || !ctx) return;
+  var t = at === null ? popTestAt.track : parseInt($('popTrack').value, 10);
+  var want = at === null ? popTestAt.start : at;
+  setBusy(true);
+  popScan(t).then(function (scan) {
+    var hit = null;
+    for (var i = 0; i < scan.clips.length; i++) {
+      var c = scan.clips[i];
+      var inside = at === null ? Math.abs(c.start - want) < 1e-3
+                               : c.start <= want + 1e-6 && want < c.end;
+      if (inside) hit = c;
+    }
+    if (!hit) {
+      dropPopTest();
+      throw new Error(at === null
+        ? 'The caption under test is no longer on ' + scan.track + '.'
+        : 'No caption under the playhead on ' + scan.track +
+          '. Park the playhead on one and press Test again.');
+    }
+    if (hit.why) throw new Error('That caption is ' + hit.why + ', so it is left alone.');
+    var spec = popSpec(scan);
+    if (at !== null) popDescribe(scan, spec);
+    return popApplyTo(t, [hit], spec).then(function (r) {
+      if (!r.done) throw new Error('Not popped: ' + (r.skipped[0] ? r.skipped[0].why : 'unknown'));
+      popTestAt = { track: t, start: hit.start };
+      setStatus('Popped the caption at ' + hit.start.toFixed(2) + 's on ' + scan.track +
+                '. Scrub it: it should grow out of its own middle. If it grows ' +
+                'from above or below, move Centre and it re-plays.', 'ok');
+    });
+  }).catch(popFailed).then(function () { setBusy(false); });
+}
+
+function popTest() {
+  if (busy || !ctx) return;
+  host('acPlayheadJSON()').then(function (p) {
+    if (!p || !(p.seconds >= 0)) {
+      throw new Error('Premiere did not report the playhead, so there is no caption ' +
+                      'to test on. Use Pop every caption, then Remove if it is wrong.');
+    }
+    runPopTest(p.seconds);
+  }).catch(popFailed);
+}
+
+function popAll() {
+  if (busy || !ctx) return;
+  var t = parseInt($('popTrack').value, 10);
+  dropPopTest();
+  setBusy(true);
+  setProgress(0);
+  popScan(t).then(function (scan) {
+    var todo = [], skipped = [];
+    for (var i = 0; i < scan.clips.length; i++) {
+      var c = scan.clips[i];
+      if (c.why) skipped.push(c); else todo.push(c);
+    }
+    if (!todo.length) {
+      saySkipped(skipped);
+      throw new Error('Nothing on ' + scan.track + ' can be popped.');
+    }
+    var spec = popSpec(scan);
+    say('--- pop ' + todo.length + ' caption' + (todo.length === 1 ? '' : 's') +
+        ' on ' + scan.track + ' ---');
+    popDescribe(scan, spec);
+    setStatus('Popping ' + todo.length + ' captions on ' + scan.track + '...');
+    return popApplyTo(t, todo, spec).then(function (r) {
+      for (var i = 0; i < r.skipped.length; i++) skipped.push(r.skipped[i]);
+      setProgress(100);
+      saySkipped(skipped);
+      say('popped ' + r.done + ', ' + r.keys + ' keys', 'good');
+      setStatus('Popped ' + r.done + ' caption' + (r.done === 1 ? '' : 's') + ' on ' +
+                scan.track + (skipped.length ? ', ' + skipped.length + ' left alone (see log)' : '') +
+                '. Remove undoes it.', 'ok');
+    });
+  }).catch(popFailed).then(function () { setBusy(false); });
+}
+
+function popRemove() {
+  if (busy || !ctx) return;
+  var t = parseInt($('popTrack').value, 10);
+  dropPopTest();
+  setBusy(true);
+  setProgress(0);
+  popScan(t).then(function (scan) {
+    var todo = [];
+    for (var i = 0; i < scan.clips.length; i++) {
+      if (scan.clips[i].state === 'ours') todo.push(scan.clips[i]);
+    }
+    if (!todo.length) {
+      setProgress(null);
+      setStatus('No popped captions on ' + scan.track + '.', 'ok');
+      return;
+    }
+    return popBatches(t, todo, function (items) {
+      return host('acPopRemove(' + t + ', ' + items + ', ' + popWindow() + ')');
+    }).then(function (r) {
+      setProgress(100);
+      saySkipped(r.skipped);
+      say('removed the pop from ' + r.done + ' caption' + (r.done === 1 ? '' : 's'), 'good');
+      setStatus('Removed the pop from ' + r.done + ' caption' + (r.done === 1 ? '' : 's') +
+                ' on ' + scan.track + '.', 'ok');
+    });
+  }).catch(popFailed).then(function () { setBusy(false); });
+}
+
+/* ---- resize: captions ALREADY on a track --------------------------------- *
+
+   Scales every caption about its own centre -- host.jsx acResizeApply() has
+   the geometry -- using the SAME Centre the pop uses, so a Centre already
+   checked with the pop test is already right here.
+
+   ⚠️ The slider is the TRACK'S TYPICAL SIZE, not a per-clip value. Resizing
+   multiplies every caption by target / median, so a caption someone sized on
+   its own keeps its proportion to the rest instead of being flattened to the
+   same number. It also makes the button idempotent -- pressing it twice at
+   80 % gives 80 %, not 64 % -- and reversible: 100 puts every caption back. */
+
+/* The typical resting scale of every caption on a track that has Motion to
+   scale, and the typical resting height of those same captions. */
+function sizeStats(scan) {
+  var todo = [], scales = [], ys = [];
+  for (var i = 0; i < scan.clips.length; i++) {
+    var c = scan.clips[i];
+    if (c.state === 'skip' || !(c.scale > 0) || c.y === null || c.y === undefined) continue;
+    todo.push(c); scales.push(c.scale); ys.push(c.y);
+  }
+  return { todo: todo, scale: todo.length ? median(scales) : null,
+           y: todo.length ? median(ys) : null };
+}
+
+/* Put the slider on the size the captions ARE. Silent when there is nothing
+   to read -- an empty track has no size, and the default is the honest
+   answer for captions that were never resized. */
+function readTrackSize() {
+  var t = parseInt($('popTrack').value, 10);
+  if (!(t >= 0)) return Promise.resolve();
+  return popScan(t).then(function (scan) {
+    var s = sizeStats(scan);
+    if (s.scale === null) return;
+    var c = SIZE_CONTROLS[0];
+    var lo = parseFloat($(c.id).min), hi = parseFloat($(c.id).max);
+    $(c.id).value = Math.max(lo, Math.min(hi, s.scale));
+    renderControls();
+    if (Math.abs(s.scale - 100) > 0.05) {
+      say(scan.track + ' captions are at ' + s.scale.toFixed(1) + '% size' +
+          (s.scale < lo || s.scale > hi ? ' -- outside the slider, which shows the nearest end' : ''),
+          s.scale < lo || s.scale > hi ? 'bad' : '');
+    }
+  }).catch(function () {});   // a read that fails leaves the slider alone; the
+                              // resize itself re-scans and reports properly
+}
+
+function resizeAll() {
+  if (busy || !ctx) return;
+  var t = parseInt($('popTrack').value, 10);
+  var target = controlValue(SIZE_CONTROLS[0]);
+  dropPopTest();
+  setBusy(true);
+  setProgress(0);
+  popScan(t).then(function (scan) {
+    var s = sizeStats(scan);
+    if (!s.todo.length) throw new Error('Nothing on ' + scan.track + ' can be resized.');
+    var g = target / s.scale;
+    if (Math.abs(g - 1) < 1e-4) {
+      setProgress(null);
+      setStatus(scan.track + ' captions are already at ' + target + '%.', 'ok');
+      return;
+    }
+    var centre = controlValue(popControl('popCentre')) / 100;
+    var arg = JSON.stringify({ g: g, dy: centre - s.y });
+    say('--- resize ' + s.todo.length + ' caption' + (s.todo.length === 1 ? '' : 's') +
+        ' on ' + scan.track + ': ' + s.scale.toFixed(1) + '% -> ' + target +
+        '%, about ' + (centre * 100).toFixed(1) + '% down the frame ---');
+    setStatus('Resizing ' + s.todo.length + ' captions on ' + scan.track + '...');
+    return popBatches(t, s.todo, function (items) {
+      return host('acResizeApply(' + t + ', ' + items + ', ' + arg + ')');
+    }).then(function (r) {
+      setProgress(100);
+      saySkipped(r.skipped);
+      say('resized ' + r.done + ', ' + r.keys + ' values', 'good');
+      setStatus('Resized ' + r.done + ' caption' + (r.done === 1 ? '' : 's') + ' on ' +
+                scan.track + ' to ' + target + '%' +
+                (r.skipped.length ? ', ' + r.skipped.length + ' left alone (see log)' : '') +
+                '. Set 100 and resize again to undo.', 'ok');
+    });
+  }).catch(popFailed).then(function () {
+    setBusy(false);
+    // Re-read, so the slider states what the captions now are -- including
+    // after a partial failure, when that is not what was asked for.
+    readTrackSize();
+  });
+}
+
 /* ---- the run ------------------------------------------------------------- */
 
 function runJob(args, onProgress) {
@@ -566,6 +1005,7 @@ function generate() {
     say(done.count + ' captions, ' + done.templates + ' templates, ' +
         done.seconds + 's transcribing', 'good');
     dropPreview();          // this run now owns the track
+    dropPopTest();          // and may be replacing the caption under test
     setStatus('Placing ' + done.count + ' caption clips...');
     setProgress(92);
     return host('acPlace(' + JSON.stringify(done.manifest) + ', ' + trackIndex + ')')
@@ -622,6 +1062,7 @@ $('bisect').onclick = function () {
   var cellSet = $('stroke').checked ? 'stroke' : 'ladder';
   setBusy(true);
   dropPreview();
+  dropPopTest();
   say('--- style matrix (' + cellSet + ') on V' + (t + 1) + ' ---');
 
   var args = [
@@ -670,13 +1111,18 @@ $('bisect').onclick = function () {
 $('source').onchange = updateHint;
 $('preview').onclick = function () { if (!busy) placePreview(); };
 $('reset').onclick = function () { if (!busy) resetSliders(); };
+$('popTest').onclick = popTest;
+$('popAll').onclick = popAll;
+$('popRemove').onclick = popRemove;
+$('popTrack').onchange = function () { dropPopTest(); savePop(); readTrackSize(); };
+$('resizeAll').onclick = resizeAll;
 /* One wiring pass over the table, so a new control is a row and nothing else.
    `input` fires while dragging and on every keystroke; the readout has to track
    the handle live, so it updates on every event and only the expensive re-bake
    is debounced. */
-for (var s = 0; s < CONTROLS.length; s++) {
+for (var s = 0; s < ALL_CONTROLS.length; s++) {
   (function (c) {
-    $(c.id).oninput = function () { renderControls(); schedulePreview(); };
+    $(c.id).oninput = function () { renderControls(); changed(c); };
     /* ⛔ THE NUMBER FIELD HAS NO `input` HANDLER, AND THAT IS THE FIX FOR TWO
        BUGS, NOT AN OMISSION.
        It used to call applyTyped on every keystroke, which wrote the clamped
@@ -710,7 +1156,7 @@ for (var s = 0; s < CONTROLS.length; s++) {
     $(c.num).onchange = function () { applyTyped(c); showTypedValue(c); };
     $(c.num).onblur = function () { showTypedValue(c); };
     $(c.reset).onclick = function () { if (!busy) resetControl(c); };
-  })(CONTROLS[s]);
+  })(ALL_CONTROLS[s]);
 }
 /* ⚠️ The IIFE is not decoration. `var` is function-scoped, so a handler that
    closed over the loop variable would see the LAST control for every row --
@@ -720,6 +1166,7 @@ for (var s = 0; s < CONTROLS.length; s++) {
    debounce anyway: a click while a slider's 300 ms window is still open would
    otherwise start a second bake and the two would race onto the same track. */
 $('stroke').onchange = function () { renderControls(); schedulePreview(); };
+restorePop();
 renderControls();
 
 if (!cep) {

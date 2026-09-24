@@ -42,6 +42,8 @@ WHAT_EACH_COVERS = {
     "check_style_mogrt.py": "the bake layer writes the bytes it means to",
     "check_caption_fit.py": "no caption is wider than its template's box",
     "check_timing.py": "no caption appears before the voice it belongs to",
+    "check_pop.py": "pop-in runs right under ES3 and cannot touch text, "
+                    "clips or tracks",
     "font_metrics.py": "string widths match a known Premiere render",
 }
 
