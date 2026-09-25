@@ -43,7 +43,7 @@ editable graphic in the timeline — which is the entire point of the project.
 ### 1. Clone
 
 ```bash
-git clone https://github.com/phakeoA/premiere-autocaption.git
+git clone https://github.com/phakeoA/premiere-autocaption-extensions.git
 ```
 
 Clone it wherever you like — it does not need to live in Adobe's extensions folder, step 4 links it
@@ -85,7 +85,7 @@ the files you edit are the files Premiere runs. In **cmd** (not PowerShell — `
 builtin), with the real path to your clone:
 
 ```
-mklink /J "%APPDATA%\Adobe\CEP\extensions\com.phakeo.autocaption" "C:\path\to\premiere-autocaption"
+mklink /J "%APPDATA%\Adobe\CEP\extensions\com.phakeo.autocaption" "C:\path\to\premiere-autocaption-extensions"
 ```
 
 ### 5. Allow unsigned extensions
