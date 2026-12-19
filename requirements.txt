@@ -9,6 +9,11 @@
 # Speech recognition. Pulls ctranslate2, tokenizers, huggingface-hub, av, onnxruntime.
 faster-whisper==1.2.1
 
+# Audio decoding. Comes in with faster-whisper, which asks for any av >= 11; pinned
+# because faster-whisper 1.2.1 passes av.open() an option that PyAV 19 removed, and
+# every transcription then stops with a TypeError.
+av==18.1.1
+
 # Model download (tools/fetch_model.py). Comes in with faster-whisper; pinned
 # because the download script is called on its own.
 huggingface-hub==1.31.0
