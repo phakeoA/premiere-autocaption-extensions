@@ -1,0 +1,6 @@
+{
+    "name": "autocaption-resolve",
+    "version": "1.0.0",
+    "description": "AutoCaption panel for DaVinci Resolve Studio (Workflow Integration plugin)",
+    "main": "main.js"
+}

@@ -44,6 +44,11 @@ WHAT_EACH_COVERS = {
     "check_timing.py": "no caption appears before the voice it belongs to",
     "check_pop.py": "pop-in runs right under ES3 and cannot touch text, "
                     "clips or tracks",
+    "check_resolve_host.py": "Resolve side vs a fake Resolve: caption frames, "
+                             "footage never cleared, rollback, read-back, "
+                             "the textplus manifests, main.js's call parser",
+    "check_resolve_panel.py": "the panel run hidden under Resolve's own Electron, "
+                              "through to resolve_host (SKIPs without Resolve)",
     "font_metrics.py": "string widths match a known Premiere render",
 }
 

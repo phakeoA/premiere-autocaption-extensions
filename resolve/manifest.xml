@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<BlackmagicDesign>
+    <Plugin>
+        <Id>com.phakeo.autocaption</Id>
+        <Name>AutoCaption</Name>
+        <Version>1.0</Version>
+        <Description>Offline auto-captions (faster-whisper large-v3) placed as editable Text+ clips</Description>
+        <FilePath>main.js</FilePath>
+    </Plugin>
+</BlackmagicDesign>

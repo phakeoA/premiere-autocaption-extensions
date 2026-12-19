@@ -27,6 +27,11 @@ __pycache__/
 *.wav
 autocaption_*/
 
+# ---- Folder sync between two PCs ---------------------------------------------
+.stfolder/
+.stversions/
+.stignore
+
 # ---- Editors / OS ------------------------------------------------------------
 .vscode/
 .idea/

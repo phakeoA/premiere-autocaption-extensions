@@ -189,6 +189,86 @@ def resolve_style(template, height, font_name, size_pct,
     return style, budget
 
 
+def resolve_style_textplus(width, height, font_name, size_pct,
+                           stroke=False, stroke_pct=DEFAULT_STROKE_PCT,
+                           highlight=False):
+    """(style, budget) for a DaVinci Resolve Text+ caption -- resolve_style's twin.
+
+    Same rule: never write a size we cannot measure. One difference: a Text+
+    template's own typeface cannot be read from outside Resolve (its comp exists
+    only once a copy sits on a timeline), so there is no template face to fall
+    back on and a font is REQUIRED. The panel always has one selected unless the
+    font list failed to load, and that already says so loudly.
+
+    Text+ is POINT text: it never wraps, so the line's room is the frame width less
+    the margin Adobe's boxed templates leave -- the ratio Premiere's own point-text
+    template is measured with (_POINT_TEXT_MARGIN).
+
+    Nothing is baked: tools/resolve_host.py writes these values into each caption's
+    Text+ inputs and reports what the tool then holds.
+
+    `highlight` = the spoken word drawn yellow over the caption (a second Text+
+    inside each caption's comp, resolve_host.highlight_lua); the manifest then
+    carries every word's start time.
+    """
+    if not width or not height:
+        raise RuntimeError("the frame size is unknown: pass --width and --height")
+    path = list_fonts.families().get(font_name) if font_name else None
+    if not path:
+        raise RuntimeError("Pick a font. In Resolve the caption size is measured "
+                           "against the font file, and a Text+ template's own "
+                           "face cannot be read from outside Resolve.")
+    try:
+        face = font_metrics.Font(path)
+    except (font_metrics.FontError, OSError) as exc:
+        raise RuntimeError("Could not measure %s: %s" % (font_name, exc))
+    base_px = style_mogrt.font_px(height, size_pct)
+    budget = font_metrics.LineBudget(face, base_px, width * _POINT_TEXT_MARGIN, 0)
+    style = {"font": font_name, "font_size": base_px, "stroke": bool(stroke),
+             "highlight": bool(highlight)}
+    if stroke:
+        style["stroke_pct"] = stroke_pct
+        style["stroke_width"] = style_mogrt.stroke_px(base_px, stroke_pct)
+    return style, budget
+
+
+def build_textplus(job, chunks, style, budget, position, offset, audible_end):
+    """The Resolve manifest: times, text and ONE run-wide style.
+
+    No files per caption -- Text+ takes its text and style at runtime -- so this is
+    the Premiere bake loop minus the bake. The per-caption shrink survives: a
+    single word wider than the frame gets its own smaller size, which
+    resolve_host.py writes into that caption alone.
+
+    t1 is carried as well as t0. Premiere's importMGT takes a duration baked into
+    the template; AppendToTimeline needs both ends. So is each word's start
+    ("words", one per space-separated word of the text, same clock), which the
+    highlighted-word style switches on.
+    """
+    items, shrunk = [], 0
+    for c in chunks:
+        end = max(min(c["t1"], audible_end), c["t0"] + 1.0 / job.fps)
+        item = {"text": c["text"], "t0": round(c["t0"] + offset, 4),
+                "t1": round(end + offset, 4),
+                "words": [round(s + offset, 4) for s in c.get("starts", [])]}
+        if not budget(c["text"]):
+            smaller = budget.max_size(c["text"])
+            if smaller and smaller < style["font_size"]:
+                item["font_size"] = smaller
+                shrunk += 1
+        items.append(item)
+    if shrunk:
+        emit(stage="templates", pct=87,
+             msg="%d caption(s) held a word too wide for the frame; "
+                 "those were sized down to fit" % shrunk)
+    manifest = os.path.join(job.workdir, "manifest.json")
+    with open(manifest, "w", encoding="utf-8") as f:
+        json.dump({"fps": job.fps, "target": "textplus", "template": job.template,
+                   "style": style, "position": position, "items": items},
+                  f, ensure_ascii=False)
+    return manifest, items
+
+
 def build(job):
     """Run the pipeline. `job` is the parsed command line.
 
@@ -201,9 +281,14 @@ def build(job):
     if not os.path.isdir(workdir):
         os.makedirs(workdir)
 
-    style, budget = resolve_style(job.template, job.height, job.font,
-                                  job.size_pct, job.stroke == "on",
-                                  job.stroke_pct)
+    if job.target == "textplus":
+        style, budget = resolve_style_textplus(job.width, job.height, job.font,
+                                               job.size_pct, job.stroke == "on",
+                                               job.stroke_pct, job.highlight == "on")
+    else:
+        style, budget = resolve_style(job.template, job.height, job.font,
+                                      job.size_pct, job.stroke == "on",
+                                      job.stroke_pct)
     # Written ONLY when asked for. The stock template is correct, so the default
     # is to leave it alone rather than re-assert a value (01_traps.md SS28).
     #
@@ -301,6 +386,14 @@ def build(job):
             raise RuntimeError("every caption falls outside the selected clip's "
                                "in/out range")
     offset = job.clip_start - job.clip_in
+
+    if job.target == "textplus":
+        manifest, items = build_textplus(job, chunks, style, budget, position,
+                                         offset, audible_end)
+        emit(stage="done", pct=100, manifest=manifest, srt=job.srt,
+             count=len(items), templates=0,
+             seconds=round(result["transcribe_seconds"], 1))
+        return
 
     # One template PER CAPTION now, because the text is baked into it rather than
     # written afterwards -- setValue() on Source Text renders the graphic blank.
@@ -400,7 +493,12 @@ def main():
     ap.add_argument("--model", default="large-v3")
     ap.add_argument("--lang", default="en")
     ap.add_argument("--font", default=None)
-    ap.add_argument("--template", required=True)
+    # mogrt = Premiere (one baked .mogrt per caption); textplus = DaVinci Resolve
+    # (a manifest tools/resolve_host.py places from a Media Pool Text+ template).
+    ap.add_argument("--target", choices=("mogrt", "textplus"), default="mogrt")
+    # A .mogrt PATH for Premiere; for Resolve, the Media Pool template's reference,
+    # which is passed through to the manifest untouched.
+    ap.add_argument("--template", default=None)
     # Percent of frame height, not pixels: one setting reads the same at every
     # resolution. 10.7% = 205 px on a 1920-tall frame, the size the USER picked
     # from matrix v6.
@@ -413,16 +511,21 @@ def main():
     # survives both the size slider and the sequence resolution.
     ap.add_argument("--stroke-pct", type=float, default=DEFAULT_STROKE_PCT,
                     dest="stroke_pct")
+    # Resolve only: the word being said drawn yellow over the caption. on/off
+    # for the same reason as --stroke; Premiere's .mogrt path ignores it.
+    ap.add_argument("--highlight", choices=("on", "off"), default="off")
     # Normalized, 0.5 is centre. DEFAULT None = do not write position at all;
     # the stock template already places the caption correctly (01_traps.md SS28).
     # y is a fine TRIM: it clips off the bottom of frame past about 0.63.
     ap.add_argument("--x", type=float, default=None)
     ap.add_argument("--y", type=float, default=None)
     ap.add_argument("--scale", type=float, default=None)
-    # Only --height. The caption size is a percent of frame HEIGHT and
-    # nothing here has ever needed the width: --width was declared,
-    # accepted and sent on every run without being read once.
+    # The caption size is a percent of frame HEIGHT, so Premiere needs only
+    # --height: --width was once declared, accepted and sent on every run
+    # without being read once. It came back for Resolve alone, where it IS read:
+    # Text+ is point text, so the frame width is the line's whole room.
     ap.add_argument("--height", type=int, default=1920)
+    ap.add_argument("--width", type=int, default=None)
     # Where the transcribed media sits on the timeline, when captioning one clip
     # rather than the whole sequence. A word at media time m is HEARD at
     # clip-start + (m - clip-in), and media outside [in, out) has been trimmed
@@ -432,6 +535,8 @@ def main():
     ap.add_argument("--clip-in", type=float, default=0.0, dest="clip_in")
     ap.add_argument("--clip-out", type=float, default=None, dest="clip_out")
     a = ap.parse_args()
+    if a.target == "mogrt" and not a.template:
+        ap.error("--template is required for Premiere (--target mogrt)")
 
     try:
         build(a)

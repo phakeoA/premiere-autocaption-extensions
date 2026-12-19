@@ -172,11 +172,17 @@ def chunk_words(words, mode="phrase", case="upper", strip=True,
     for g in groups:
         if not g:
             continue
+        text = render(g)
         out.append({
-            "text": render(g),
+            "text": text,
             "t0": g[0]["t0"],
             "t1": g[-1]["t1"],
             "n": len(g),
+            # When each WORD of the text starts, one entry per space-separated
+            # token of `text` -- the highlighted-word style lights token j from
+            # starts[j]. Counted off the rendered string, because a transcript
+            # word can hold no token (stripped punctuation) or, rarely, two.
+            "starts": [w["t0"] for w in g for _ in w["w"].split()][:len(text.split())],
         })
 
     # Hold each caption until the next begins, when the gap is small.

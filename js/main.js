@@ -7,6 +7,10 @@
    getSystemPath directly, which is all this needs. */
 
 var cep = window.__adobe_cep__ || null;
+/* Inside DaVinci Resolve (resolve/, a Workflow Integration plugin) this same
+   panel runs in Electron. There is no CEP bridge there: resolve/preload.js names
+   the repo, and host() answers through tools/resolve_host.py instead of host.jsx. */
+var RESOLVE = window.AUTOCAPTION_RESOLVE || null;
 var cp = require('child_process');
 var fs = require('fs');
 var path = require('path');
@@ -17,6 +21,7 @@ var logEl = $('log');
 var ctx = null;
 var busy = false;
 var fontsLoaded = false;
+var preferTrack = null;     // Resolve: the track a "New track" run just made
 
 /* ---- plumbing ------------------------------------------------------------ */
 
@@ -29,6 +34,7 @@ function say(text, cls) {
 }
 
 function extPath() {
+  if (RESOLVE) return String(RESOLVE.root).replace(/\\/g, '/');
   if (!cep) return '';
   var p = decodeURI(cep.getSystemPath('extension'));
   return p.replace(/^file:\/{2,3}/, '').replace(/\\/g, '/');
@@ -53,6 +59,7 @@ var PYTHON = EXT + '/.venv/Scripts/pythonw.exe';
 /* host.jsx is re-read on every call: CEP only evaluates the manifest's
    ScriptPath at panel load, so without this every edit needs a full restart. */
 function host(call) {
+  if (RESOLVE) return resolveHost(call);
   return new Promise(function (resolve, reject) {
     if (!cep) return reject(new Error('No CEP bridge.'));
     var wrapped =
@@ -67,6 +74,46 @@ function host(call) {
       try { resolve(JSON.parse(res)); }
       catch (e) { reject(new Error('Unreadable reply from Premiere: ' + String(res).slice(0, 120))); }
     });
+  });
+}
+
+/* In Resolve a host() call string is never executed. It is split into its name
+   and its argument list, and goes to tools/resolve_host.py as JSON. main.js only
+   ever builds those arguments out of numbers and JSON.stringify -- the same
+   strings host.jsx evaluates in Premiere -- so "[" + arguments + "]" is always
+   valid JSON, and parsing it runs nothing. */
+var HOST_CALLS = ['acContext', 'acTemplates', 'acRenderAudio', 'acPlace',
+                  'acClearTrack', 'acPlayheadJSON', 'acPopScan', 'acPopApply',
+                  'acPopRemove', 'acResizeApply'];
+
+/* ES3 on purpose (a loop, not indexOf): tools/check_resolve_host.js runs this
+   very function under Windows' JScript, as check_pop.js does with host.jsx. */
+function parseHostCall(call) {
+  var m = /^\s*(ac\w+)\s*\(([\s\S]*)\)\s*$/.exec(String(call));
+  var known = false;
+  for (var i = 0; m && i < HOST_CALLS.length; i++) known = known || HOST_CALLS[i] === m[1];
+  if (!known) throw new Error('Not a host call: ' + String(call).slice(0, 80));
+  return { call: m[1], args: JSON.parse('[' + m[2] + ']') };
+}
+
+function resolveHost(call) {
+  return new Promise(function (done, reject) {
+    var req;
+    try { req = parseHostCall(call); }
+    catch (e) { return reject(new Error('Bad host call: ' + String(call).slice(0, 80))); }
+    var proc = cp.spawn(PYTHON, [EXT + '/tools/resolve_host.py']);
+    var out = '', err = '';
+    proc.stdout.on('data', function (b) { out += b.toString(); });
+    proc.stderr.on('data', function (b) { err += b.toString(); });
+    proc.on('error', function (e) { reject(new Error('Could not start Python: ' + e.message)); });
+    proc.on('close', function (code) {
+      var lines = out.trim().split('\n');
+      try { return done(JSON.parse(lines[lines.length - 1])); }
+      catch (e) {
+        reject(new Error(err.trim().split('\n').pop() || ('Resolve helper exited ' + code)));
+      }
+    });
+    proc.stdin.end(JSON.stringify(req));
   });
 }
 
@@ -131,7 +178,7 @@ function setBusy(state) {
   $('go').disabled = state;
   $('go').textContent = state ? 'Working...' : 'Generate captions';
   var ids = ['source', 'track', 'mode', 'case', 'template', 'font',
-             'stroke', 'preview', 'reset',
+             'stroke', 'highlight', 'look', 'preview', 'reset',
              'popTrack', 'popTest', 'popAll', 'popRemove', 'resizeAll'];
   for (var i = 0; i < ids.length; i++) $(ids[i]).disabled = state;
   /* Set LAST of the two. This loop walks a hand-written id list, and a name that
@@ -313,7 +360,37 @@ function resetControl(c) {
 
 function resetSliders() {
   $('stroke').checked = false;
+  $('highlight').checked = false;
   for (var i = 0; i < CONTROLS.length; i++) $(CONTROLS[i].id).value = CONTROLS[i].def;
+  renderControls();
+  schedulePreview();
+}
+
+/* The yellow-word look (Resolve), as values for the controls above -- so nothing
+   here is a hidden style, and every number it sets can still be moved. Measured
+   on Resolve 21 at 1920x1080:
+   Arial Black 68 px = 6.3 % of the height; a 7 px outline past the letters =
+   10.5 % of 68 px (stroke_px rounds 7.14 to 7); Text+ centre y 0.130 = the
+   stock caption centre 0.2 moved down by a 0.570 trim (01_traps.md 50.11). */
+var LOOK = { font: 'Arial Black', stroke: true, highlight: true,
+             values: { size: 6.3, strokew: 10.5, posy: 0.57, posx: 0.5 } };
+
+function applyLook() {
+  for (var i = 0; i < CONTROLS.length; i++) {
+    var c = CONTROLS[i];
+    if (LOOK.values.hasOwnProperty(c.id)) $(c.id).value = LOOK.values[c.id];
+  }
+  $('stroke').checked = LOOK.stroke;
+  $('highlight').checked = LOOK.highlight;
+  /* A select ignores a value it has no option for and goes blank, so the font
+     is only claimed when the list really holds it. */
+  var fonts = $('font').options, found = false;
+  for (var k = 0; k < fonts.length; k++) {
+    if (fonts[k].value === LOOK.font) { $('font').value = LOOK.font; found = true; }
+  }
+  say(found ? 'Yellow-word look set: ' + LOOK.font + ', size ' + LOOK.values.size +
+              '%, outline ' + LOOK.values.strokew + '%, yellow spoken word'
+            : LOOK.font + ' is not installed; the rest of the look was set', found ? '' : 'bad');
   renderControls();
   schedulePreview();
 }
@@ -330,18 +407,44 @@ function loadContext() {
 
     var track = $('track');
     track.innerHTML = '';
+    if (RESOLVE) {
+      /* Resolve never clears a track holding footage (resolve_host.py), so a
+         brand-new track is offered first and is the default whenever the top
+         track already holds anything. */
+      var fresh = document.createElement('option');
+      fresh.value = '-1';
+      fresh.textContent = 'New track on top';
+      track.appendChild(fresh);
+    }
     for (var i = c.tracks.length - 1; i >= 0; i--) {
       var o = document.createElement('option');
       o.value = c.tracks[i].index;
-      o.textContent = c.tracks[i].name +
-        (c.tracks[i].clips ? ' (' + c.tracks[i].clips + ' clips, will be cleared)' : ' (empty)');
+      /* The host can describe a track itself (Resolve says which tracks hold
+         footage and are never cleared); Premiere's wording otherwise. */
+      o.textContent = c.tracks[i].name + (c.tracks[i].note ||
+        (c.tracks[i].clips ? ' (' + c.tracks[i].clips + ' clips, will be cleared)' : ' (empty)'));
+      if (RESOLVE && c.tracks[i].keep) o.disabled = true;
       track.appendChild(o);
     }
+    if (RESOLVE) {
+      /* The top track if it holds nothing the panel may not clear (empty, or
+         its own captions); else a new one. ⚠️ Setting a select's value picks a
+         DISABLED option too, so the match is made by hand and a disabled
+         track -- even the one a run just used -- falls back to a new track. */
+      var top = c.tracks[c.tracks.length - 1];
+      var want = preferTrack !== null ? String(preferTrack)
+               : (top && !top.keep ? String(top.index) : '-1');
+      track.value = '-1';
+      for (var k = 0; k < track.options.length; k++) {
+        if (track.options[k].value === want && !track.options[k].disabled) track.value = want;
+      }
+      preferTrack = null;
+    }
     fillPopTracks(c.tracks);
-    readTrackSize();
+    if (!RESOLVE) readTrackSize();
 
-    say('Sequence "' + c.sequence + '", ' + c.width + 'x' + c.height +
-        ', ' + c.fps.toFixed(2) + ' fps');
+    say((RESOLVE ? 'Timeline "' : 'Sequence "') + c.sequence + '", ' + c.width +
+        'x' + c.height + ', ' + c.fps.toFixed(2) + ' fps');
     for (var k = c.tracks.length - 1; k >= 0; k--) {
       say('  ' + c.tracks[k].name + ': ' + c.tracks[k].clips + ' clips');
     }
@@ -359,6 +462,13 @@ function loadContext() {
         sel.appendChild(o);
       }
       say(t.templates.length + ' templates available');
+      /* Resolve: captions are copies of a Text+ in the Media Pool, so with none
+         there is nothing to place, and the message names the one drag that fixes
+         it. Check again re-reads the Media Pool. */
+      if (RESOLVE && !t.templates.length) {
+        showBlocked(t.message || 'No Text+ template in the Media Pool.');
+        return;
+      }
     }
     return loadFonts();
   }).catch(function (e) {
@@ -412,14 +522,18 @@ function srtTarget() {
   if ($('source').value === 'selection' && ctx.selectedClip) {
     return ctx.selectedClip.path.replace(/\.[^.\\\/]+$/, '') + '.srt';
   }
-  var dir = ctx.projectPath ? path.dirname(ctx.projectPath) : os.tmpdir();
+  /* Resolve keeps projects in a database, not a file, so its host names a folder
+     instead: the footage's own. */
+  var dir = ctx.projectPath ? path.dirname(ctx.projectPath) : (ctx.srtDir || os.tmpdir());
   return (dir + '/' + ctx.sequence.replace(/[\\\/:*?"<>|]/g, '_') + '.srt').replace(/\\/g, '/');
 }
 
 function updateHint() {
   if (!ctx) return;
   if ($('source').value === 'selection' && !ctx.selectedClip) {
-    $('hint').textContent = 'No clip selected in the timeline. Click one, or use Active sequence.';
+    $('hint').textContent = RESOLVE
+      ? 'No clip under the playhead. Park the playhead on the clip to caption, or use Whole timeline.'
+      : 'No clip selected in the timeline. Click one, or use Active sequence.';
     return;
   }
   var note = '';
@@ -450,6 +564,28 @@ function updateHint() {
 
 var previewTimer = null;
 var previewLive = false;
+
+/* Resolve may have made the track a placement used ("New track on top").
+   Pointing the selector at it keeps the next preview or Generate on the SAME
+   track, instead of stacking a fresh one per slider move. */
+function adoptTrack(r) {
+  if (!RESOLVE || !(r.trackIndex >= 0)) return;
+  preferTrack = r.trackIndex;
+  var sel = $('track');
+  if (sel.value !== '-1') return;
+  var o = document.createElement('option');
+  o.value = r.trackIndex;
+  o.textContent = r.track + ' (captions, will be replaced)';
+  sel.insertBefore(o, sel.options[1] || null);
+  sel.value = String(r.trackIndex);
+}
+
+/* What the host READ BACK after placing -- in Resolve, what the Text+ inputs and
+   the clips' frames now hold -- as opposed to anything this panel asked for. */
+function sayNotes(r) {
+  var notes = (r && r.notes) || [];
+  for (var i = 0; i < notes.length; i++) say(notes[i]);
+}
 
 /* Slider moves arrive continuously while dragging. Re-baking per event would
    queue dozens of Python spawns and place them out of order, so the last move
@@ -493,6 +629,8 @@ function placePreview() {
       '--height', String(ctx.height)
     ].concat(styleArgs());
     if ($('font').value) args.push('--font', $('font').value);
+    if (RESOLVE) args.push('--target', 'textplus', '--width', String(ctx.width),
+                           '--highlight', $('highlight').checked ? 'on' : 'off');
     return python(args);
   }).then(function (out) {
     var d = JSON.parse(out);
@@ -500,6 +638,8 @@ function placePreview() {
     return host('acPlace(' + JSON.stringify(d.manifest) + ', ' + trackIndex + ')');
   }).then(function (r) {
     if (!r.ok) throw new Error(r.error);
+    adoptTrack(r);
+    sayNotes(r);
     previewLive = true;
     $('preview').textContent = 'Update preview';
     setStatus('Preview on ' + r.track + '. Move a slider to update it.', 'ok');
@@ -942,13 +1082,42 @@ function runJob(args, onProgress) {
   });
 }
 
+/* Resolve picks "the clip" by the playhead, which moves while the panel is open,
+   so it is read again right before it is used instead of trusted from the last
+   load. (Premiere's selection is read at load, as it always was.) */
+function refreshSelection() {
+  return host('acContext()').then(function (c) {
+    if (c && c.ok && ctx) ctx.selectedClip = c.selectedClip;
+  });
+}
+
 function generate() {
+  if (busy || !ctx) return;
+  if (RESOLVE && $('source').value === 'selection') {
+    // Held busy while the playhead is re-read, so a second click cannot start
+    // a second run; released just before the run takes the panel itself.
+    setBusy(true);
+    refreshSelection().then(function () {
+      setBusy(false);
+      updateHint();
+      startGenerate();
+    }, function (e) {
+      setBusy(false);
+      setStatus(e.message, 'err');
+    });
+    return;
+  }
+  startGenerate();
+}
+
+function startGenerate() {
   if (busy || !ctx) return;
 
   var trackIndex = parseInt($('track').value, 10);
   var source = $('source').value;
   if (source === 'selection' && !ctx.selectedClip) {
-    setStatus('Select a clip in the timeline first.', 'err');
+    setStatus(RESOLVE ? 'No clip under the playhead. Park it on the clip to caption.'
+                      : 'Select a clip in the timeline first.', 'err');
     return;
   }
 
@@ -986,6 +1155,8 @@ function generate() {
       '--height', String(ctx.height)
     ].concat(styleArgs());
     if (font) args.push('--font', font);
+    if (RESOLVE) args.push('--target', 'textplus', '--width', String(ctx.width),
+                           '--highlight', $('highlight').checked ? 'on' : 'off');
     /* Only for a timeline clip. The mixdown IS the sequence, so its defaults of
        0 are correct there and passing them would just be noise. */
     if (source === 'selection' && ctx.selectedClip) {
@@ -1002,7 +1173,8 @@ function generate() {
       if (msg.msg) { setStatus(msg.msg); say(msg.msg); }
     });
   }).then(function (done) {
-    say(done.count + ' captions, ' + done.templates + ' templates, ' +
+    say(done.count + ' captions' +
+        (done.templates ? ', ' + done.templates + ' templates' : '') + ', ' +
         done.seconds + 's transcribing', 'good');
     dropPreview();          // this run now owns the track
     dropPopTest();          // and may be replacing the caption under test
@@ -1015,6 +1187,8 @@ function generate() {
       throw new Error(out.r.error +
         (out.r.rolledBack ? ' Removed ' + out.r.rolledBack + ' clips; timeline restored.' : ''));
     }
+    adoptTrack(out.r);
+    sayNotes(out.r);
     setProgress(100);
     setStatus(out.r.placed + ' editable captions on ' + out.r.track + '.', 'ok');
     say('placed ' + out.r.placed + ' clips on ' + out.r.track, 'good');
@@ -1108,7 +1282,13 @@ $('bisect').onclick = function () {
     setBusy(false);
   });
 };
-$('source').onchange = updateHint;
+$('source').onchange = function () {
+  if (RESOLVE && !busy && $('source').value === 'selection') {
+    refreshSelection().then(updateHint, updateHint);
+  } else {
+    updateHint();
+  }
+};
 $('preview').onclick = function () { if (!busy) placePreview(); };
 $('reset').onclick = function () { if (!busy) resetSliders(); };
 $('popTest').onclick = popTest;
@@ -1166,11 +1346,27 @@ for (var s = 0; s < ALL_CONTROLS.length; s++) {
    debounce anyway: a click while a slider's 300 ms window is still open would
    otherwise start a second bake and the two would race onto the same track. */
 $('stroke').onchange = function () { renderControls(); schedulePreview(); };
+$('highlight').onchange = function () { schedulePreview(); };
+$('look').onclick = function () { if (!busy) applyLook(); };
 restorePop();
 renderControls();
 
-if (!cep) {
-  showBlocked('This panel must run inside Premiere Pro.');
+if (RESOLVE) {
+  /* Resolve's API cannot read the timeline selection, so the second source is
+     the clip under the playhead. Resize, pop-in and the style matrix have no
+     Resolve side yet (resolve_host.py answers them with a refusal), so their
+     controls are not shown rather than shown dead. */
+  $('source').options[0].textContent = 'Whole timeline';
+  $('source').options[1].textContent = 'Clip under playhead';
+  $('bisect').hidden = true;
+  $('existing').hidden = true;
+  /* The yellow spoken word is a Text+ comp; a .mogrt caption has none. */
+  $('highlightRow').hidden = false;
+  $('look').hidden = false;
+}
+
+if (!cep && !RESOLVE) {
+  showBlocked('This panel must run inside Premiere Pro or DaVinci Resolve.');
 } else if (!fs.existsSync(PYTHON)) {
   showBlocked('Python environment missing at .venv. The speech engine is not installed.');
 } else {

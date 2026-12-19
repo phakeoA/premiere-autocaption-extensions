@@ -1,0 +1,6 @@
+{
+    "name": "autocaption-resolve-smoke",
+    "version": "1.0.0",
+    "description": "Headless smoke test of the AutoCaption Resolve panel (tools/check_resolve_panel.py)",
+    "main": "main.js"
+}

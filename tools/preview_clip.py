@@ -49,9 +49,49 @@ def sample_text(budget):
     return best
 
 
+def preview_textplus(a):
+    """The Resolve preview: the same one-caption manifest, with nothing baked.
+
+    resolve_host.py writes the style into the placed Text+ and reports what the
+    tool then holds, so the outline is described here only as REQUESTED -- this
+    process never sees the caption it describes (01_traps.md SS44)."""
+    style, budget = run_job.resolve_style_textplus(a.width, a.height, a.font,
+                                                   a.size_pct, a.stroke == "on",
+                                                   a.stroke_pct, a.highlight == "on")
+    position = None
+    if a.x is not None or a.y is not None:
+        position = (0.5 if a.x is None else a.x, 0.5 if a.y is None else a.y)
+    text = sample_text(budget)
+    t0 = max(a.at, 0.0)
+    # The sample is not spoken, so its words take turns at an even pace: the
+    # preview then shows the yellow word moving, which is the style's whole point.
+    n = len(text.split())
+    words = [round(t0 + k * a.seconds / n, 4) for k in range(n)]
+    manifest = os.path.join(a.workdir, "manifest.json")
+    with open(manifest, "w", encoding="utf-8") as fh:
+        json.dump({"fps": a.fps, "target": "textplus", "template": a.template,
+                   "style": style, "position": position,
+                   "items": [{"text": text, "t0": t0, "t1": t0 + a.seconds,
+                              "words": words}]},
+                  fh, ensure_ascii=False)
+    sys.stdout.write(json.dumps({
+        "manifest": manifest,
+        "text": text,
+        "font_size": style["font_size"],
+        "stroke": ("asked for %s px" % style["stroke_width"]) if style.get("stroke")
+                  else "off",
+        "fits": budget.describe(),
+    }))
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--template", required=True)
+    # Same meaning as run_job.py's: a .mogrt path for Premiere, or a Media Pool
+    # template reference for Resolve (--target textplus).
+    ap.add_argument("--target", choices=("mogrt", "textplus"), default="mogrt")
+    ap.add_argument("--template", default=None)
+    ap.add_argument("--width", type=int, default=None)
     ap.add_argument("--workdir", required=True)
     ap.add_argument("--at", type=float, default=0.0,
                     help="sequence seconds to place at (the playhead)")
@@ -64,13 +104,19 @@ def main():
     ap.add_argument("--stroke", choices=("on", "off"), default="off")
     ap.add_argument("--stroke-pct", type=float,
                     default=run_job.DEFAULT_STROKE_PCT, dest="stroke_pct")
+    ap.add_argument("--highlight", choices=("on", "off"), default="off")
     ap.add_argument("--x", type=float, default=None)
     ap.add_argument("--y", type=float, default=None)
     ap.add_argument("--height", type=int, default=1920)
     a = ap.parse_args()
+    if a.target == "mogrt" and not a.template:
+        ap.error("--template is required for Premiere (--target mogrt)")
 
     if not os.path.isdir(a.workdir):
         os.makedirs(a.workdir)
+
+    if a.target == "textplus":
+        return preview_textplus(a)
 
     style, budget = run_job.resolve_style(a.template, a.height, a.font,
                                           a.size_pct, a.stroke == "on",

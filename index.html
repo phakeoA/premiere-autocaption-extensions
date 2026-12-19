@@ -319,6 +319,23 @@
     </div>
   </div>
 
+  <!-- RESOLVE ONLY, shown by js/main.js: the word being said drawn yellow over
+       its caption -- a second Text+ in each caption's comp, linked to the one
+       the user edits (tools/resolve_host.py, highlight_lua). A .mogrt caption has
+       no equivalent, so Premiere never shows these two.
+       The LOOK button is a preset, not a style: it only moves the controls
+       above, so every value it sets stays visible and editable. -->
+  <div class="field" id="highlightRow" hidden>
+    <label for="highlight">Spoken word</label>
+    <div class="check"
+         title="Each caption lights the word being said in yellow, moving to the next word as it is spoken. Edit a caption's text in the Inspector and the yellow follows, as long as the number of words stays the same.">
+      <input type="checkbox" id="highlight">
+      <label for="highlight">Highlight it in yellow</label>
+    </div>
+  </div>
+  <button id="look" class="wide" hidden
+          title="Sets Arial Black at 6.3% (68 px at 1080p), a 7 px black outline, the caption 87% of the way down the frame and the yellow spoken word. Every value lands in the controls above, where you can still change it.">Yellow-word look</button>
+
   <!-- Both trims DEFAULT TO STOCK and send nothing at all in that state. The
        vertical range stops at 0.62 because 0.64 rendered only its top edge and
        0.66 was off frame entirely (01_traps.md 26) -- a measured wall, not a
@@ -345,7 +362,7 @@
   <button id="go">Generate captions</button>
   <div class="rowend">
     <button id="preview" title="Places one caption at the playhead on the chosen track, at the current size and position. Premiere renders it, so it cannot misrepresent what Generate will produce. Moving a slider re-places it.">Preview at playhead</button>
-    <button id="reset" title="Return every style control to its default: size, the outline and its thickness, and both position trims.">Reset</button>
+    <button id="reset" title="Return every style control to its default: size, the outline and its thickness, both position trims, and (in Resolve) the yellow spoken word.">Reset</button>
   </div>
   <button id="bisect" title="Places 9 captions on the chosen track, one every 3 seconds, each adding exactly one variable. Scrub them: the first one that misbehaves names the cause. With the outline on, it places the outline strip instead - widths and both draw orders. Each strip has its own deliberately-broken cell, and the log says which one and what it should look like - read that line before reading the strip.">Diagnostics: place style matrix</button>
 
@@ -357,7 +374,9 @@
        because Premiere exposes no bounding box: where a caption's middle sits
        on screen cannot be read by a script, and every attempt to derive that
        geometry from the template file has failed (01_traps.md 25-29). Pop's
-       Test checks it by eye; the resize then shrinks toward the same point. -->
+       Test checks it by eye; the resize then shrinks toward the same point.
+       Wrapped so the Resolve panel can hide it: it has no Resolve side yet. -->
+  <div id="existing">
   <h2>Existing captions</h2>
   <div class="hint">Changes captions already on a track. The text is never touched.</div>
   <div class="field">
@@ -413,6 +432,7 @@
     <button id="popRemove" title="Takes the pop off every caption on this track, putting each back exactly as it was. Captions with keyframes of their own are left alone.">Remove</button>
   </div>
   <button id="popAll" class="wide" title="Pops every caption on this track. Captions that already have Scale or Position keyframes of their own are left alone and listed in the log.">Pop every caption</button>
+  </div>
   <div id="bar"><div id="fill"></div></div>
   <div id="status"></div>
   <div class="hint" id="hint"></div>

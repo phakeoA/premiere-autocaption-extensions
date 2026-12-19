@@ -1,6 +1,7 @@
 # AutoCaption
 
-A free, fully offline auto-captioning panel for **Adobe Premiere Pro 2020 (14.x)**.
+A free, fully offline auto-captioning panel for **Adobe Premiere Pro 2020 (14.x)**, which also
+runs inside **DaVinci Resolve Studio 21** ([setup](#davinci-resolve-studio-optional)).
 
 Transcribes your sequence locally with [faster-whisper](https://github.com/SYSTRAN/faster-whisper),
 then places the captions on a track as **editable Motion Graphics clips** — one clip per caption.
@@ -100,6 +101,44 @@ reg add HKCU\Software\Adobe\CSXS.9 /v PlayerDebugMode /t REG_SZ /d 1 /f
 ### 6. Restart Premiere
 
 The panel appears under **Window → Extensions → AutoCaption**.
+
+### DaVinci Resolve Studio (optional)
+
+The same panel also runs inside **DaVinci Resolve Studio 21** as a Workflow Integration plugin
+(Workflow Integrations are a Studio feature). Steps 1–3 above are shared; then:
+
+1. Run `resolve\install.cmd` once. It links the `resolve\` folder into Resolve's
+   `Workflow Integration Plugins` folder, so later edits to the repo are live.
+2. In Resolve: **Preferences → System → General → External scripting using: Local.** The panel
+   talks to Resolve through its scripting API from a Python helper (`tools/resolve_host.py`).
+3. Restart Resolve. The panel is under **Workspace → Workflow Integrations → AutoCaption**.
+4. In each project, put one **Text+** in the Media Pool. Resolve 21 will not drag **Effects →
+   Titles → Text+** straight into the Media Pool, so drag it onto any timeline first, then drag
+   that clip from the timeline into the Media Pool (the timeline clip can go afterwards). Captions
+   are copies of that title: style it first if you want (font, colour, shadow), and the panel keeps
+   whatever it does not set itself.
+
+What is different in Resolve:
+
+- Each caption is a **Text+ title** on a video track, placed with exact start and end frames.
+  Select one and edit its text in the Inspector.
+- **Spoken word: Highlight it in yellow** lights the word being said in yellow, moving word by
+  word as it is spoken. Each caption's Fusion comp gets a second Text+ ("Highlight") linked to
+  the one you edit, so a fixed typo keeps the yellow on its word as long as the word count stays.
+  **Yellow-word look** sets every control for that style in one click: Arial Black at 6.3 %
+  (68 px at 1080p), a 7 px black outline, the caption 87 % of the way down, the yellow word on.
+- **Track** defaults to **New track on top**. The panel only ever clears clips it placed itself
+  (it marks each caption's comp); footage, effects, title cards and captions made any other way
+  are listed but cannot be picked.
+- **Source** is **Whole timeline** (its audio is rendered through the Deliver page, and your render
+  settings, page and In/Out marks are put back) or **Clip under playhead** (Resolve's API cannot
+  read the timeline selection).
+- Size, outline and position work as in Premiere. Text+ units were measured from rendered frames:
+  Size is the em as a share of the frame height, and the outline width is how far it reaches past
+  the letters. A stock Text+ sits mid-frame, so an unstyled template is moved to 80 % of the way
+  down; a template you positioned keeps its own place.
+- **Existing captions** (resize, pop-in) and the style matrix are Premiere-only for now and are
+  hidden in Resolve.
 
 ---
 
@@ -239,6 +278,11 @@ Numbers from an RTX 3070 Ti, on a real 44.9-second clip scored against a written
   where it overshoots past 100%. It is back to full sharpness once the pop settles.
 - **Undo pop-in with Remove, not Ctrl+Z.** Premiere records every keyframe as its own undo
   step, so one run leaves hundreds of them. **Remove** reverses the whole run in one click.
+- **The Resolve side is newer and less tested than the Premiere side.** Placing captions, the
+  yellow word and the text measurements were checked on a running Resolve Studio 21.0.2 through its
+  scripting API, and the panel has run in Resolve's own Electron in an automated check. Not yet
+  confirmed by hand: a full run from the panel window inside Resolve, and the whole-timeline audio
+  render, which has only run against the simulated Resolve in `tools/check_resolve_host.py`.
 - **Premiere 14.x only.** Later versions moved the caption APIs; this panel does not attempt to
   support them.
 
@@ -249,6 +293,9 @@ captions and therefore needs the workaround. If you are on a newer Premiere, its
 transcription is likely a better fit. Pull requests that widen the version range are welcome, but
 the `[14.0,14.9]` host range in `CSXS/manifest.xml` is a deliberate statement about what has
 actually been tested, not an oversight.
+
+The Resolve plugin targets Resolve Studio 21.0. Resolve Studio has its own subtitle
+generator; this panel exists for the same transcription, chunking and styling in both editors.
 
 ---
 
@@ -272,6 +319,15 @@ tools/check_pop.py          runs the resize and pop-in code under Windows' own E
                             (JScript), against a mock Premiere, and fences it off from text
                             and clips
 tools/fetch_model.py        model download into models/
+resolve/                    the DaVinci Resolve Workflow Integration plugin (Electron):
+                            manifest.xml, main.js, preload.js, install.cmd
+tools/resolve_host.py       the Resolve half of host(): context, audio render, Text+
+                            placement, read-back -- over Resolve's external scripting API
+tools/resolve_probe.py      checks resolve_host against the running Resolve on a scratch
+                            timeline, and measures Text+ size and outline units;
+                            --highlight checks the yellow word in exported stills
+tools/check_resolve_host.py resolve_host against a fake Resolve, plus main.js's call parser
+tools/check_resolve_panel.py the panel run hidden under Resolve's own Electron
 ```
 
 ## Development notes
@@ -286,7 +342,7 @@ Things that cost real time here, kept short:
   target is not a checker:
   ```bash
   .venv\Scripts\python.exe tools\check_all.py
-```
+  ```
 - **`js/main.js` builds each Python command line by hand**, and argparse exits 2 on an unknown
   flag — which surfaces as a bare exit code the panel cannot explain. After changing either side:
   ```bash
