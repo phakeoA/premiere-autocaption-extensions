@@ -116,7 +116,8 @@ The same panel also runs inside **DaVinci Resolve Studio 21** as a Workflow Inte
 (Workflow Integrations are a Studio feature). Steps 1–3 above are shared; then:
 
 1. Run `resolve\install.cmd` once. It links the `resolve\` folder into Resolve's
-   `Workflow Integration Plugins` folder, so later edits to the repo are live.
+   `Workflow Integration Plugins` folder, so later edits to the repo are live. A portable Resolve
+   has to be open while you run it.
 2. In Resolve: **Preferences → System → General → External scripting using: Local.** The panel
    talks to Resolve through its scripting API from a Python helper (`tools/resolve_host.py`).
 3. Restart Resolve. The panel is under **Workspace → Workflow Integrations → AutoCaption**.

@@ -9,15 +9,22 @@ set "HERE=%HERE:~0,-1%"
 set "PLUGINS=%PROGRAMDATA%\Blackmagic Design\DaVinci Resolve\Support\Workflow Integration Plugins"
 set "LINK=%PLUGINS%\com.phakeo.autocaption"
 
-if not exist "%PROGRAMDATA%\Blackmagic Design\DaVinci Resolve\Support" (
-  echo DaVinci Resolve's Support folder was not found under %PROGRAMDATA%.
+if not exist "%PROGRAMDATA%\Blackmagic Design\DaVinci Resolve\Support\Developer\Scripting" (
+  echo DaVinci Resolve was not found under %PROGRAMDATA%.
+  echo Is yours a portable build? Then open it, and run this again while it is open.
+  pause
   exit /b 1
 )
 if not exist "%PLUGINS%" mkdir "%PLUGINS%"
 if exist "%LINK%" (
   echo Already installed: "%LINK%"
+  pause
   exit /b 0
 )
 mklink /J "%LINK%" "%HERE%"
-if errorlevel 1 exit /b 1
+if errorlevel 1 (
+  pause
+  exit /b 1
+)
 echo Installed. Restart Resolve, then open Workspace ^> Workflow Integrations ^> AutoCaption.
+pause
