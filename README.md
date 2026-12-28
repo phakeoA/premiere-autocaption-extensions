@@ -7,6 +7,9 @@ Transcribes your sequence locally with [faster-whisper](https://github.com/SYSTR
 then places the captions on a track as **editable Motion Graphics clips** — one clip per caption.
 Double-click any of them in Premiere and retype. It also writes a `.srt` beside your project file.
 
+English gets a careful listening: two speech models hear every line four times between them and vote
+on the doubtful words, then each word is timed against the sound itself.
+
 Nothing is uploaded. No API key, no subscription, no account.
 
 ---
@@ -33,9 +36,9 @@ editable graphic in the timeline — which is the entire point of the project.
 | **Premiere Pro** | 2020, version 14.x. Nothing else is supported — see [Scope](#scope). |
 | **OS** | Windows. The DLL loading, font lookup and path handling are Windows-specific. |
 | **Python** | 3.12 |
-| **GPU** | NVIDIA with ~5 GB VRAM for `large-v3`. CPU works, far slower. |
+| **GPU** | NVIDIA with 4 GB of free VRAM for `large-v3`. With more free, the panel works in bigger batches (up to 12 GB). Without an NVIDIA card only the command line works, with `--device cpu`, far slower. |
 | **ffmpeg** | `ffmpeg` and `ffprobe` on `PATH`. |
-| **Disk** | ~3 GB for the model, ~2.3 GB for the virtual environment. |
+| **Disk** | ~3 GB for Whisper, ~1 GB for the two extra models, ~2.3 GB for the virtual environment. |
 
 ---
 
@@ -69,13 +72,18 @@ py -3.12 -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-### 3. Download the model
+### 3. Download the models
 
-~3 GB. It lands in `models/` inside the project rather than in a hidden user-profile cache.
+~4 GB. They land in `models/` inside the project rather than in a hidden user-profile cache.
 
 ```bash
 .venv\Scripts\python.exe tools\fetch_model.py large-v3
+.venv\Scripts\python.exe tools\fetch_model.py extras
 ```
+
+`extras` are a second speech recognizer and a letter model, which the careful listening of English
+needs. Without them the panel still works, on Whisper alone: more words are wrong and most words
+light up about a tenth of a second off.
 
 `large-v3-turbo` and `tiny` are also available if you want to trade accuracy for speed.
 
@@ -126,13 +134,21 @@ What is different in Resolve:
   word as it is spoken. Each caption's Fusion comp gets a second Text+ ("Highlight") linked to
   the one you edit, so a fixed typo keeps the yellow on its word as long as the word count stays.
   **Yellow-word look** sets every control for that style in one click: Arial Black at 6.3 %
-  (68 px at 1080p), a 7 px black outline, the caption 87 % of the way down, the yellow word on.
+  (68 px at 1080p), a 7 px black outline, the caption 87 % of the way down, the yellow word on,
+  whole phrases in sentence case.
 - **Track** defaults to **New track on top**. The panel only ever clears clips it placed itself
   (it marks each caption's comp); footage, effects, title cards and captions made any other way
   are listed but cannot be picked.
 - **Source** is **Whole timeline** (its audio is rendered through the Deliver page, and your render
   settings, page and In/Out marks are put back) or **Clip under playhead** (Resolve's API cannot
   read the timeline selection).
+- **Source: Voice tracks, a colour each** is for recordings where every speaker has an audio track
+  of their own. Give each voice a colour and leave game sound and music on **Not a voice**. The
+  panel mutes the other audio tracks, renders one voice at a time and puts the mutes back. Each
+  voice gets its own track of captions in its colour, named after its audio track, and the next run
+  replaces that track. White captions light the spoken word in yellow, the other colours in white.
+  When two people talk at once, the second one's caption moves up a row until the sentence ends.
+  A preview goes on a track of its own, which the next run takes away.
 - Size, outline and position work as in Premiere. Text+ units were measured from rendered frames:
   Size is the em as a share of the frame height, and the outline width is how far it reaches past
   the letters. A stock Text+ sits mid-frame, so an unstyled template is moved to 80 % of the way
@@ -150,8 +166,10 @@ Open a sequence, open the panel, and set:
 |---|---|
 | **Source** | Mix down the whole active sequence, or transcribe just the selected clip. |
 | **Track** | Which video track the panel owns. **It clears this track before placing**, so give it an empty one. |
-| **Chunking** | One word at a time, a 2–4 word phrase, or a full line per caption. |
+| **Chunking** | One word at a time, a 2–4 word phrase, whole phrases of up to 6 words, or a full line per caption. Captions break at pauses, commas and the joints of a sentence. |
 | **Case** | `UPPERCASE`, `Sentence case`, or exactly as transcribed. |
+| **Names** | Names and unusual words, separated by commas. The panel gives them to Whisper as a hint and spells words that sound the same your way. It remembers the list. |
+| **Swearing** | **Star out swear words** writes `f***` and `sh*t` in the captions and in the `.srt`. Off by default. |
 | **Template** | One of Premiere's own 10 built-in caption templates. |
 | **Font** | Any installed font family. See [Known limitations](#known-limitations). |
 | **Size** | Caption size as a percent of frame height, so one setting reads the same at any resolution. |
@@ -168,9 +186,8 @@ the template's own value alone.
 updates it as you move a slider. Premiere renders it, so it cannot misrepresent what **Generate**
 will produce. It lives on the owned track and is cleared by the next placement.
 
-Hit **Generate captions**. A 45-second clip takes roughly 20 seconds end to end. The `.srt` is
-written next to your `.prproj`; every temporary file is deleted afterwards, on success and on
-failure alike.
+Hit **Generate captions**. The `.srt` is written next to your `.prproj`; every temporary file is
+deleted afterwards, on success and on failure alike.
 
 Captions are sized for your sequence automatically — caption size is a percent of frame height, so
 one setting reads the same on 1080×1920, 1920×1080 or 4K. To change anything else after placing,
@@ -214,7 +231,14 @@ their animation keeps its shape. A caption you moved on its own keeps its own pi
 
 ### Command line
 
-The Python half runs standalone, without Premiere:
+The Python half runs standalone, without Premiere. This is the whole run up to the placing, and
+leaves `video.srt`:
+
+```bash
+.venv\Scripts\python.exe tools\run_job.py --media video.mp4 --workdir temp\run --srt video.srt --mode long --case sentence --names "Ann, Valorant" --target textplus --font Arial --size-pct 6 --width 1920 --height 1080
+```
+
+Whisper alone, in two steps:
 
 ```bash
 .venv\Scripts\python.exe tools\transcribe.py video.mp4 --model large-v3 --device cuda --lang en
@@ -227,8 +251,11 @@ The Python half runs standalone, without Premiere:
 
 ```
 acRenderAudio()       sequence audio -> temp WAV   (or the selected clip directly)
-tools/transcribe.py   faster-whisper large-v3, word-level timings
-tools/chunk.py        words -> chunks (word / phrase / line  x  upper / sentence / asis)
+tools/listen.py       English: hears each stretch of speech four times (Whisper large-v3 with
+                      the lines around it, without them, and slowed down; then Parakeet),
+                      votes on the doubtful words, times every word by its letters
+tools/transcribe.py   other languages, or no extra models: Whisper large-v3 alone
+tools/chunk.py        words -> chunks (word / phrase / long / line  x  upper / sentence / asis)
                       -> writes the .srt, the one lasting deliverable
 tools/style_mogrt.py  one .mogrt per caption, in a single pass: text + duration
                       into definition.json, position/scale into the graphic XML,
@@ -240,14 +267,28 @@ js/main.js            deletes the temp workdir on success and on failure
 Transcription stays deliberately dumb about presentation: it emits word-level timings, and every
 decision about how captions *look* happens downstream from those.
 
+Votes settle a doubtful word first. The letter model then scores how well each candidate fits the
+sound, and can overrule a narrow vote. The same model gives the time of each letter, and the word is
+stretched to where its sound rises out of the background and sinks back into it.
+
 ## Measured performance
 
-Numbers from an RTX 3070 Ti, on a real 44.9-second clip scored against a written script:
+Scored against captions corrected by hand, on a nine-minute gaming video with two voices and a list
+of names:
 
-- **96.27% accuracy** (WER 3.73%). The only two misses were unvoiced laughter and `two hundred`
-  transcribed as `200`.
-- **4.6–4.8× realtime** — about 9.5 seconds of transcription for 45 seconds of audio.
-- A full run: 38 captions, 38 templates, ~35 MB of temp, all wiped.
+| Recording | Wrong words | Whisper alone | Word starts off by (median) | Whisper alone |
+|---|---|---|---|---|
+| A person, on a track of their own | 3.6% | 8.8% | 0.007 s | 0.103 s |
+| A synthetic voice, on its own track | 2.3% | 2.6% | 0.003 s | 0.137 s |
+| The finished mix, with game sound | 4.2% | 9.1% | 0.013 s | 0.137 s |
+
+Those captions were timed with the same kind of letter model, which flatters the times. A Windows
+speech voice reports exactly when it says each word: against that, half of the word starts are
+within 0.025 s and nine in ten within 0.055 s. Whisper alone gets 0.110 s and 0.205 s.
+`tools/check_listening.py` repeats this test.
+
+Nine minutes of sound take 40 seconds on an RTX 5090, loading included. The careful listening has
+not been timed on a smaller card yet. Whisper alone ran at 4.6–4.8× realtime on an RTX 3070 Ti.
 
 ---
 
@@ -270,9 +311,12 @@ Numbers from an RTX 3070 Ti, on a real 44.9-second clip scored against a written
   sequence. Rebuilding the composition to the sequence's real size was tried and **reverted** — it
   broke rendering outright. Authoring your own `.mogrt` at your sequence's size is the real fix for
   *look*.
-- **Word timings are corrected against the audio.** Whisper reports the first word after a pause
-  starting up to 0.9 s early — its start lands in the back of the pause. The panel detects real
-  speech boundaries and holds those word starts back, before captions are grouped.
+- **Some words are still misheard**, about 2 to 4 in 100 in the recordings above, mostly mumbled or
+  spoken over loud game sound. Read the captions once before you publish them.
+- **Only English gets the careful listening.** Whisper alone reports the first word after a pause
+  starting up to 0.9 s early, because its start lands in the back of the pause. For the other
+  languages the panel detects real speech boundaries and holds those word starts back, before
+  captions are grouped.
 - **Pop-in scales the rendered frame, not the vector text.** It animates the clip's Motion
   effect, which rasterises first, so the text may look a touch soft on the two or three frames
   where it overshoots past 100%. It is back to full sharpness once the pop settles.
@@ -281,8 +325,9 @@ Numbers from an RTX 3070 Ti, on a real 44.9-second clip scored against a written
 - **The Resolve side is newer and less tested than the Premiere side.** Placing captions, the
   yellow word and the text measurements were checked on a running Resolve Studio 21.0.2 through its
   scripting API, and the panel has run in Resolve's own Electron in an automated check. Not yet
-  confirmed by hand: a full run from the panel window inside Resolve, and the whole-timeline audio
-  render, which has only run against the simulated Resolve in `tools/check_resolve_host.py`.
+  confirmed by hand: a full run from the panel window inside Resolve, the whole-timeline audio
+  render and the voice tracks. Those have only run against the simulated Resolve in
+  `tools/check_resolve_host.py`.
 - **Premiere 14.x only.** Later versions moved the caption APIs; this panel does not attempt to
   support them.
 
@@ -307,7 +352,17 @@ index.html                  panel UI, styled to match Premiere's own
 js/main.js                  orchestration: spawns Python, calls the host, wipes temp
 jsx/host.jsx                ExtendScript: context, audio export, track ownership, placement
 tools/run_job.py            one entry point: media in, manifest + .srt out
+tools/listen.py             the careful listening, start to finish
+tools/sound.py              ffmpeg -> samples, loudness, stretches of speech
+tools/whisper_ear.py        Whisper in batches sized to the free VRAM, with hints
+tools/second_ear.py         Parakeet TDT 0.6B v2, on the CPU
+tools/letters.py            the letter model: how a word can be said, and when it was
+tools/voting.py             lines the hearings up and settles the doubtful words
+tools/word_times.py         where each word starts and ends in the sound
+tools/wording.py            names, capitals and swear-word stars
 tools/transcribe.py         ffmpeg -> faster-whisper, word timings
+tools/phrasing.py           where a caption may break
+tools/turns.py              the captions of several voices on one screen
 tools/chunk.py              chunking and SRT writing
 tools/style_mogrt.py        the bake layer: everything a .mogrt carries
 tools/style_matrix.py       diagnostic strip, one variable per caption
@@ -318,6 +373,11 @@ tools/check_panel_args.py   checks main.js spawns Python with flags Python accep
 tools/check_pop.py          runs the resize and pop-in code under Windows' own ES3 engine
                             (JScript), against a mock Premiere, and fences it off from text
                             and clips
+tools/check_words.py        votes, word times, names and line breaks, on made-up sound
+tools/check_listening.py    a spoken test text through the whole run (needs the models)
+tools/check_panel_run.py    the panel clicked through in a hidden browser: panel_stub.js
+                            stands in for Resolve, panel_steps.js does the clicking
+tools/check_all.py          runs every check; --quick skips those that need the models
 tools/fetch_model.py        model download into models/
 resolve/                    the DaVinci Resolve Workflow Integration plugin (Electron):
                             manifest.xml, main.js, preload.js, install.cmd
@@ -372,3 +432,10 @@ MIT — see [LICENSE](LICENSE).
 
 Adobe, Premiere Pro and the caption templates the panel places are Adobe's. This project ships
 none of them; it uses the ones already installed with Premiere.
+
+The speech models are downloaded, not shipped: OpenAI's Whisper large-v3 in the
+[faster-whisper version](https://huggingface.co/Systran/faster-whisper-large-v3) (MIT), NVIDIA's
+[Parakeet TDT 0.6B v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2) (CC-BY-4.0) in the
+[ONNX version by istupakov](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx), and Meta's
+[wav2vec2-base-960h](https://huggingface.co/facebook/wav2vec2-base-960h) (Apache 2.0) in the
+[ONNX version by Xenova](https://huggingface.co/Xenova/wav2vec2-base-960h).

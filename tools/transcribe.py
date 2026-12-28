@@ -139,18 +139,21 @@ def has_audio_stream(media):
 
 def extract_audio(media, out_wav):
     """16 kHz mono PCM -- what Whisper wants, so it never resamples internally."""
+    decode_audio(media, [(out_wav, 16000, None)])
+    return out_wav
+
+
+def decode_audio(media, outputs):
     if not os.path.isfile(media):
         raise RuntimeError("File not found: %s" % media)
     if not has_audio_stream(media):
         raise RuntimeError("%s has no audio track, so there is nothing to caption."
                            % os.path.basename(media))
 
-    cmd = [
-        find_ffmpeg(), "-y", "-loglevel", "error",
-        "-i", media,
-        "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
-        out_wav,
-    ]
+    cmd = [find_ffmpeg(), "-y", "-loglevel", "error", "-i", media]
+    for path, rate, effect in outputs:
+        cmd += ["-vn", "-ac", "1"] + (["-af", effect] if effect else [])
+        cmd += ["-ar", str(rate), "-c:a", "pcm_s16le", path]
     rc, _out, err = run_quiet(cmd)
     if rc != 0:
         # The panel shows this verbatim, so surface ffmpeg's own last line rather
@@ -159,10 +162,18 @@ def extract_audio(media, out_wav):
         why = detail[-1] if detail else "ffmpeg exited with %d" % rc
         raise RuntimeError("Could not read audio from %s: %s"
                            % (os.path.basename(media), why))
-    if not os.path.isfile(out_wav) or os.path.getsize(out_wav) < 1024:
-        raise RuntimeError("%s has no usable audio track."
-                           % os.path.basename(media))
-    return out_wav
+    for path, _rate, _effect in outputs:
+        if not os.path.isfile(path) or os.path.getsize(path) < 1024:
+            raise RuntimeError("%s has no usable audio track."
+                               % os.path.basename(media))
+
+
+def model_folder(name):
+    folder = os.path.join(MODELS, name)
+    if not os.path.isdir(folder):
+        raise RuntimeError("model not downloaded: %s\n  run: python tools/fetch_model.py %s"
+                           % (folder, name))
+    return folder
 
 
 # Whisper mirrors the style of its prompt. With no prompt this model returned the
@@ -315,10 +326,7 @@ def transcribe(media, model_name="large-v3", device="cuda", lang="en",
     """
     from faster_whisper import WhisperModel
 
-    model_dir = os.path.join(MODELS, model_name)
-    if not os.path.isdir(model_dir):
-        raise RuntimeError("model not downloaded: %s\n  run: python tools/fetch_model.py %s"
-                           % (model_dir, model_name))
+    model_dir = model_folder(model_name)
 
     if compute_type is None:
         # int8_float16 halves VRAM versus float16 at no meaningful accuracy cost,

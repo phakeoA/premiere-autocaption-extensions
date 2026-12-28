@@ -26,6 +26,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import resolve_host                  # noqa: E402
 import run_job                       # noqa: E402  (resolve_style)
 import style_mogrt                   # noqa: E402
 
@@ -67,12 +68,15 @@ def preview_textplus(a):
     # preview then shows the yellow word moving, which is the style's whole point.
     n = len(text.split())
     words = [round(t0 + k * a.seconds / n, 4) for k in range(n)]
+    item = {"text": text, "t0": t0, "t1": t0 + a.seconds, "words": words}
+    voices = run_job.voices_in(a.voices)[:1]
+    if voices:
+        item.update(run_job.look_of(voices, 0))
     manifest = os.path.join(a.workdir, "manifest.json")
     with open(manifest, "w", encoding="utf-8") as fh:
         json.dump({"fps": a.fps, "target": "textplus", "template": a.template,
-                   "style": style, "position": position,
-                   "items": [{"text": text, "t0": t0, "t1": t0 + a.seconds,
-                              "words": words}]},
+                   "style": style, "position": position, "items": [item],
+                   "voices": [resolve_host.PREVIEW] if voices else []},
                   fh, ensure_ascii=False)
     sys.stdout.write(json.dumps({
         "manifest": manifest,
@@ -93,6 +97,7 @@ def main():
     ap.add_argument("--template", default=None)
     ap.add_argument("--width", type=int, default=None)
     ap.add_argument("--workdir", required=True)
+    ap.add_argument("--voices", default=None)
     ap.add_argument("--at", type=float, default=0.0,
                     help="sequence seconds to place at (the playhead)")
     ap.add_argument("--seconds", type=float, default=3.0)

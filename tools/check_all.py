@@ -13,7 +13,7 @@ name because it is a module that also calibrates itself.
 
     python tools/check_all.py [--quick]
 
---quick skips the one that needs the speech model and a real transcription run.
+--quick skips the ones that need the speech models and a real transcription run.
 Exit 0 only if every one of them exits 0.
 """
 
@@ -28,7 +28,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS = os.path.join(ROOT, "tools")
 
 # Checkers that transcribe real audio on a GPU. Correct, but minutes not seconds.
-SLOW = {"check_timing.py"}
+SLOW = {"check_timing.py", "check_listening.py"}
 
 # Modules that are not named check_* but do calibrate themselves.
 EXTRA = [("font_metrics.py", ["--selftest"])]
@@ -42,6 +42,12 @@ WHAT_EACH_COVERS = {
     "check_style_mogrt.py": "the bake layer writes the bytes it means to",
     "check_caption_fit.py": "no caption is wider than its template's box",
     "check_timing.py": "no caption appears before the voice it belongs to",
+    "check_words.py": "votes, letter timing, names, capitals, stars and line breaks, "
+                      "on made-up sound",
+    "check_listening.py": "a spoken test text comes back with its words, times and name "
+                          "right (SKIPs without the extra models)",
+    "check_panel_run.py": "the panel clicked through in a hidden browser with a stand-in "
+                          "for Resolve: voices, names, stars, preview",
     "check_pop.py": "pop-in runs right under ES3 and cannot touch text, "
                     "clips or tracks",
     "check_resolve_host.py": "Resolve side vs a fake Resolve: caption frames, "

@@ -86,7 +86,7 @@ def main():
     else:
         need(s.get("blocked") and "Resolve is not answering" in why,
              "Resolve closed: blocked with resolve_host's own message -- %r" % why[:120])
-    need(s.get("sources") == ["Whole timeline", "Clip under playhead"],
+    need(s.get("sources") == ["Whole timeline", "Clip under playhead", "Voice tracks, a colour each"],
          "Resolve source labels: %s" % s.get("sources"))
     need(s.get("bisectHidden") and s.get("existingHidden"),
          "the Premiere-only sections are hidden")

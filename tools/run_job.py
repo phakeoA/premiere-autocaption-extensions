@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 import sys
+import time
 import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -26,13 +27,20 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import chunk as chunker            # noqa: E402
 import font_metrics                # noqa: E402
 import list_fonts                  # noqa: E402
+import listen                      # noqa: E402
 import style_mogrt                 # noqa: E402
 import transcribe as tr            # noqa: E402
+import turns                       # noqa: E402
+import wording                     # noqa: E402
 
 # A box with no measurable width is point text (Simple Web Caption is 0 x 0): it
 # never wraps, so the only limit is the frame. Adobe's own boxed templates are
 # 1783 of a 1920-wide comp, so borrow that ratio rather than inventing one.
 _POINT_TEXT_MARGIN = 1783.0 / 1920.0
+
+COMPACT = 1080.0 / 1783.0
+
+ROW_HEIGHT = 1.35
 
 
 def emit(**kw):
@@ -232,7 +240,11 @@ def resolve_style_textplus(width, height, font_name, size_pct,
     return style, budget
 
 
-def build_textplus(job, chunks, style, budget, position, offset, audible_end):
+def look_of(voices, k):
+    return {"voice": k, "fill": voices[k]["fill"], "highlight_rgb": voices[k]["spoken"]}
+
+
+def build_textplus(job, chunks, style, budget, position, offset, audible_end, voices=()):
     """The Resolve manifest: times, text and ONE run-wide style.
 
     No files per caption -- Text+ takes its text and style at runtime -- so this is
@@ -251,6 +263,12 @@ def build_textplus(job, chunks, style, budget, position, offset, audible_end):
         item = {"text": c["text"], "t0": round(c["t0"] + offset, 4),
                 "t1": round(end + offset, 4),
                 "words": [round(s + offset, 4) for s in c.get("starts", [])]}
+        if voices:
+            item.update(look_of(voices, c["voice"]))
+        if c.get("row"):
+            raised = c["row"] * ROW_HEIGHT * style["font_size"] / float(job.height)
+            x, y = position or (0.5, 0.5)
+            item["position"] = [x, round(y - raised, 4)]
         if not budget(c["text"]):
             smaller = budget.max_size(c["text"])
             if smaller and smaller < style["font_size"]:
@@ -264,9 +282,65 @@ def build_textplus(job, chunks, style, budget, position, offset, audible_end):
     manifest = os.path.join(job.workdir, "manifest.json")
     with open(manifest, "w", encoding="utf-8") as f:
         json.dump({"fps": job.fps, "target": "textplus", "template": job.template,
-                   "style": style, "position": position, "items": items},
+                   "style": style, "position": position, "items": items,
+                   "voices": [voice["name"] for voice in voices]},
                   f, ensure_ascii=False)
     return manifest, items
+
+
+def voices_in(path):
+    if not path:
+        return []
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def hear(job, sources, names):
+    emit(stage="transcribe", pct=5, msg="Loading the speech models")
+    lacking = listen.missing(job.lang)
+    if lacking:
+        emit(stage="transcribe", pct=6, msg=lacking)
+    listener = None if lacking else listen.Listener(job.model, names)
+    heard, duration = [], 0.0
+    for k, (name, media) in enumerate(sources):
+        def tell(share, msg):
+            emit(stage="transcribe", pct=int(10 + 58 * (k + share) / len(sources)),
+                 msg="%s: %s" % (name, msg) if name else msg)
+
+        tell(0, "Extracting audio")
+        words, seconds = (listener.listen(media, job.workdir, tell) if listener
+                          else hear_simply(job, media, names, tell))
+        heard.append(words)
+        duration = max(duration, seconds)
+    return heard, duration
+
+
+def hear_simply(job, media, names, tell):
+    wav = os.path.join(job.workdir, "audio.wav")
+    tr.extract_audio(media, wav)
+    tell(0.2, "Listening")
+    # Reuse the wav already extracted; otherwise transcribe() extracts a second
+    # copy into the project folder and leaves it behind.
+    spelled = " %s." % ", ".join(names) if names else ""
+    result = tr.transcribe(media, model_name=job.model, device="cuda",
+                           lang=job.lang, wav=wav,
+                           initial_prompt=tr.PUNCTUATION_PROMPT + spelled)
+    # Read the audio's own speech boundaries BEFORE the wav is discarded, and
+    # correct the word starts with them. Whisper's first word after a pause begins
+    # at the BACK OF THE PAUSE -- median 0.43s early, worst 0.88s measured.
+    #
+    # This happens here, upstream of chunking, and that ordering is the point: the
+    # chunker breaks captions on `max_gap`, and the uncorrected timings were
+    # collapsing real pauses below that threshold, so it failed to break where a
+    # new sentence began. (tr.anchor_word_starts)
+    segments = tr.speech_segments(wav)
+    discard(wav)
+    anchored = tr.anchor_word_starts(result["words"], segments)
+    nudged = sum(1 for a, b in zip(result["words"], anchored) if b["t0"] > a["t0"] + 1e-6)
+    if segments:
+        tell(0.95, "%d speech runs; %d word start(s) held back to the voice"
+                   % (len(segments), nudged))
+    return anchored, result["duration"]
 
 
 def build(job):
@@ -302,38 +376,17 @@ def build(job):
                     0.5 if job.y is None else job.y)
     scale = job.scale
 
-    emit(stage="audio", pct=5, msg="Extracting audio")
-    wav = os.path.join(workdir, "audio.wav")
-    tr.extract_audio(job.media, wav)
-
-    emit(stage="transcribe", pct=15, msg="Loading model")
-    # Reuse the wav already extracted; otherwise transcribe() extracts a second
-    # copy into the project folder and leaves it behind.
-    result = tr.transcribe(job.media, model_name=job.model, device="cuda",
-                           lang=job.lang, wav=wav)
-    # Read the audio's own speech boundaries BEFORE the wav is discarded, and
-    # correct the word starts with them. Whisper's first word after a pause begins
-    # at the BACK OF THE PAUSE -- median 0.43s early, worst 0.88s measured.
-    #
-    # This happens here, upstream of chunking, and that ordering is the point: the
-    # chunker breaks captions on `max_gap`, and the uncorrected timings were
-    # collapsing real pauses below that threshold, so it failed to break where a
-    # new sentence began. (tr.anchor_word_starts)
-    segments = tr.speech_segments(wav)
-    discard(wav)
-    if not result["words"]:
+    names = wording.names_in(job.names)
+    voices = voices_in(job.voices)
+    started = time.time()
+    heard, duration = hear(job, [(v["name"], v["media"]) for v in voices]
+                           or [("", job.media)], names)
+    seconds = time.time() - started
+    if not any(heard):
         raise RuntimeError("no speech found in the audio")
 
-    anchored = tr.anchor_word_starts(result["words"], segments)
-    nudged = sum(1 for a, b in zip(result["words"], anchored) if b["t0"] > a["t0"] + 1e-6)
-    result["words"] = anchored
-    if segments:
-        emit(stage="align", pct=68,
-             msg="%d speech runs; %d word start(s) held back to the voice"
-                 % (len(segments), nudged))
-
     emit(stage="chunk", pct=70,
-         msg="%d words in %.0fs" % (len(result["words"]), result["duration"]))
+         msg="%d words in %.0fs" % (sum(len(words) for words in heard), duration))
     if budget:
         emit(stage="chunk", pct=72, msg="Caption budget: %s" % budget.describe())
     else:
@@ -355,8 +408,15 @@ def build(job):
              msg="Outline was asked for but this template's text size could not "
                  "be read, so there is nothing to size an outline against and "
                  "it was left off")
-    chunks = chunker.chunk_words(result["words"], mode=job.mode, case=job.case,
-                                 fits=budget)
+    compact = budget and job.mode == "long" and (job.width or 0) > job.height
+    chunks = []
+    for k, words in enumerate(heard):
+        said = chunker.chunk_words(words, mode=job.mode, case=job.case,
+                                   fits=budget.narrowed(COMPACT) if compact else budget,
+                                   names=names, stars=job.stars == "on")
+        chunks += [dict(c, voice=k) for c in said]
+    if voices:
+        chunks = turns.share_the_screen(chunks)
     if not chunks:
         raise RuntimeError("transcript produced no caption chunks")
 
@@ -389,10 +449,10 @@ def build(job):
 
     if job.target == "textplus":
         manifest, items = build_textplus(job, chunks, style, budget, position,
-                                         offset, audible_end)
+                                         offset, audible_end, voices)
         emit(stage="done", pct=100, manifest=manifest, srt=job.srt,
              count=len(items), templates=0,
-             seconds=round(result["transcribe_seconds"], 1))
+             seconds=round(seconds, 1))
         return
 
     # One template PER CAPTION now, because the text is baked into it rather than
@@ -479,12 +539,14 @@ def build(job):
 
     emit(stage="done", pct=100, manifest=manifest, srt=job.srt,
          count=len(items), templates=len(items),
-         seconds=round(result["transcribe_seconds"], 1))
+         seconds=round(seconds, 1))
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--media", required=True)
+    sound = ap.add_mutually_exclusive_group(required=True)
+    sound.add_argument("--media")
+    sound.add_argument("--voices")
     ap.add_argument("--workdir", required=True)
     ap.add_argument("--srt", required=True)
     ap.add_argument("--mode", default="phrase")
@@ -492,6 +554,8 @@ def main():
     ap.add_argument("--fps", type=float, default=29.97002997)
     ap.add_argument("--model", default="large-v3")
     ap.add_argument("--lang", default="en")
+    ap.add_argument("--names", default="")
+    ap.add_argument("--stars", choices=("on", "off"), default="off")
     ap.add_argument("--font", default=None)
     # mogrt = Premiere (one baked .mogrt per caption); textplus = DaVinci Resolve
     # (a manifest tools/resolve_host.py places from a Media Pool Text+ template).
@@ -520,10 +584,9 @@ def main():
     ap.add_argument("--x", type=float, default=None)
     ap.add_argument("--y", type=float, default=None)
     ap.add_argument("--scale", type=float, default=None)
-    # The caption size is a percent of frame HEIGHT, so Premiere needs only
-    # --height: --width was once declared, accepted and sent on every run
-    # without being read once. It came back for Resolve alone, where it IS read:
-    # Text+ is point text, so the frame width is the line's whole room.
+    # The caption size is a percent of frame HEIGHT. --width says whether the
+    # frame is wider than tall, and for Resolve it is the line's whole room,
+    # because Text+ is point text.
     ap.add_argument("--height", type=int, default=1920)
     ap.add_argument("--width", type=int, default=None)
     # Where the transcribed media sits on the timeline, when captioning one clip

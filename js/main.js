@@ -82,7 +82,7 @@ function host(call) {
    ever builds those arguments out of numbers and JSON.stringify -- the same
    strings host.jsx evaluates in Premiere -- so "[" + arguments + "]" is always
    valid JSON, and parsing it runs nothing. */
-var HOST_CALLS = ['acContext', 'acTemplates', 'acRenderAudio', 'acPlace',
+var HOST_CALLS = ['acContext', 'acTemplates', 'acRenderAudio', 'acRenderVoices', 'acPlace',
                   'acClearTrack', 'acPlayheadJSON', 'acPopScan', 'acPopApply',
                   'acPopRemove', 'acResizeApply'];
 
@@ -177,10 +177,12 @@ function setProgress(pct) {
 function setBusy(state) {
   $('go').disabled = state;
   $('go').textContent = state ? 'Working...' : 'Generate captions';
-  var ids = ['source', 'track', 'mode', 'case', 'template', 'font',
+  var ids = ['source', 'track', 'mode', 'case', 'names', 'stars', 'template', 'font',
              'stroke', 'highlight', 'look', 'preview', 'reset',
              'popTrack', 'popTest', 'popAll', 'popRemove', 'resizeAll'];
   for (var i = 0; i < ids.length; i++) $(ids[i]).disabled = state;
+  var picks = voicePicks();
+  for (var k = 0; k < picks.length; k++) picks[k].disabled = state;
   /* Set LAST of the two. This loop walks a hand-written id list, and a name that
      is not in index.html throws here -- with `busy` already true if it were set
      first, which wedges the panel on "Working..." with nothing in the log and no
@@ -373,6 +375,7 @@ function resetSliders() {
    10.5 % of 68 px (stroke_px rounds 7.14 to 7); Text+ centre y 0.130 = the
    stock caption centre 0.2 moved down by a 0.570 trim (01_traps.md 50.11). */
 var LOOK = { font: 'Arial Black', stroke: true, highlight: true,
+             mode: 'long', words: 'sentence',
              values: { size: 6.3, strokew: 10.5, posy: 0.57, posx: 0.5 } };
 
 function applyLook() {
@@ -382,6 +385,8 @@ function applyLook() {
   }
   $('stroke').checked = LOOK.stroke;
   $('highlight').checked = LOOK.highlight;
+  $('mode').value = LOOK.mode;
+  $('case').value = LOOK.words;
   /* A select ignores a value it has no option for and goes blank, so the font
      is only claimed when the list really holds it. */
   var fonts = $('font').options, found = false;
@@ -389,16 +394,133 @@ function applyLook() {
     if (fonts[k].value === LOOK.font) { $('font').value = LOOK.font; found = true; }
   }
   say(found ? 'Yellow-word look set: ' + LOOK.font + ', size ' + LOOK.values.size +
-              '%, outline ' + LOOK.values.strokew + '%, yellow spoken word'
+              '%, outline ' + LOOK.values.strokew + '%, yellow spoken word, ' +
+              'whole phrases in sentence case'
             : LOOK.font + ' is not installed; the rest of the look was set', found ? '' : 'bad');
   renderControls();
   schedulePreview();
 }
 
+var VOICE_COLOURS = [
+  { id: 'white', name: 'White', fill: [1, 1, 1], spoken: [1, 0.8667, 0] },
+  { id: 'pink', name: 'Pink', fill: [1, 0.41, 0.71], spoken: [1, 1, 1] },
+  { id: 'yellow', name: 'Yellow', fill: [1, 0.87, 0.2], spoken: [1, 1, 1] },
+  { id: 'blue', name: 'Blue', fill: [0.36, 0.75, 1], spoken: [1, 1, 1] },
+  { id: 'green', name: 'Green', fill: [0.45, 0.93, 0.45], spoken: [1, 1, 1] },
+  { id: 'orange', name: 'Orange', fill: [1, 0.6, 0.2], spoken: [1, 1, 1] },
+  { id: 'purple', name: 'Purple', fill: [0.78, 0.56, 1], spoken: [1, 1, 1] }
+];
+
+function remember(key, value) {
+  try { localStorage.setItem('autocaption.' + key, JSON.stringify(value)); } catch (e) {}
+}
+
+function remembered(key, otherwise) {
+  try { return JSON.parse(localStorage.getItem('autocaption.' + key)) || otherwise; }
+  catch (e) { return otherwise; }
+}
+
+function voicePicks() { return $('voices').getElementsByTagName('select'); }
+
+function choice(value, text) {
+  var o = document.createElement('option');
+  o.value = value;
+  o.textContent = text;
+  return o;
+}
+
+function fillVoices(sounds) {
+  var known = remembered('voices', {});
+  $('voices').innerHTML = '';
+  for (var i = 0; i < sounds.length; i++) {
+    var row = document.createElement('div');
+    var label = document.createElement('label');
+    var pick = document.createElement('select');
+    row.className = 'field voice';
+    pick.id = 'voice' + sounds[i].track;
+    label.htmlFor = pick.id;
+    label.textContent = label.title = sounds[i].name;
+    pick.setAttribute('data-track', sounds[i].track);
+    pick.setAttribute('data-name', sounds[i].name);
+    pick.appendChild(choice('', 'Not a voice'));
+    for (var k = 0; k < VOICE_COLOURS.length; k++) {
+      pick.appendChild(choice(VOICE_COLOURS[k].id, VOICE_COLOURS[k].name));
+    }
+    pick.value = known[sounds[i].name] || '';
+    pick.onchange = function () { saveVoices(); updateHint(); schedulePreview(); };
+    row.appendChild(label);
+    row.appendChild(pick);
+    $('voices').appendChild(row);
+  }
+}
+
+function saveVoices() {
+  var known = remembered('voices', {}), picks = voicePicks();
+  for (var i = 0; i < picks.length; i++) known[picks[i].getAttribute('data-name')] = picks[i].value;
+  remember('voices', known);
+}
+
+function byVoice() { return $('source').value === 'voices'; }
+
+function pickedVoices() {
+  var picks = voicePicks(), found = [];
+  for (var i = 0; i < picks.length; i++) {
+    for (var k = 0; k < VOICE_COLOURS.length; k++) {
+      if (picks[i].value === VOICE_COLOURS[k].id) {
+        found.push({ name: picks[i].getAttribute('data-name'),
+                     track: parseInt(picks[i].getAttribute('data-track'), 10),
+                     fill: VOICE_COLOURS[k].fill, spoken: VOICE_COLOURS[k].spoken });
+      }
+    }
+  }
+  return found;
+}
+
+function captionsBefore() {
+  var voices = pickedVoices(), said = [];
+  for (var i = 0; i < voices.length; i++) {
+    for (var k = 0; k < ctx.sounds.length; k++) {
+      var s = ctx.sounds[k];
+      if (s.track === voices[i].track && s.captions) said.push(s.captions + ' captions on ' + s.on);
+    }
+  }
+  return said.join(' and the ');
+}
+
+function destination() {
+  if (!byVoice()) return { voices: [], track: parseInt($('track').value, 10) };
+  var voices = pickedVoices();
+  if (voices.length) return { voices: voices, track: -1 };
+  setStatus('Give at least one voice a colour first.', 'err');
+  return null;
+}
+
+function writeVoices(voices, workdir) {
+  try { fs.mkdirSync(workdir); } catch (e) {}
+  var file = workdir + '/voices.json';
+  fs.writeFileSync(file, JSON.stringify(voices));
+  return file;
+}
+
+function renderVoices(voices, workdir) {
+  var tracks = [];
+  for (var i = 0; i < voices.length; i++) tracks.push(voices[i].track);
+  return host('acRenderVoices(' + JSON.stringify(workdir) + ', ' + JSON.stringify(tracks) + ')')
+    .then(function (r) {
+      if (!r.ok) throw new Error(r.error);
+      for (var i = 0; i < voices.length; i++) voices[i].media = r.paths[i];
+      return writeVoices(voices, workdir);
+    });
+}
+
+function showSource() {
+  $('voices').hidden = !byVoice();
+  $('trackRow').hidden = byVoice();
+}
+
 /* ---- load context -------------------------------------------------------- */
 
 function loadContext() {
-  setStatus('');
   return host('acContext()').then(function (c) {
     if (!c.ok) { showBlocked(c.error); ctx = null; return; }
     ctx = c;
@@ -441,6 +563,7 @@ function loadContext() {
       preferTrack = null;
     }
     fillPopTracks(c.tracks);
+    fillVoices(c.sounds || []);
     if (!RESOLVE) readTrackSize();
 
     say((RESOLVE ? 'Timeline "' : 'Sequence "') + c.sequence + '", ' + c.width +
@@ -536,7 +659,15 @@ function updateHint() {
       : 'No clip selected in the timeline. Click one, or use Active sequence.';
     return;
   }
-  var note = '';
+  if (byVoice() && !pickedVoices().length) {
+    $('hint').textContent = voicePicks().length
+      ? 'Give each voice a colour. Leave the game, the music and the sounds on "Not a voice".'
+      : 'No audio track of this timeline holds a clip.';
+    return;
+  }
+  var before = byVoice() ? captionsBefore() : '';
+  var note = !byVoice() ? '' : before ? ' This run replaces the ' + before + '.'
+    : ' Each voice gets its own track of captions, which its next run replaces.';
   /* The offset is now READ from the clip rather than assumed, so this reports it
      instead of warning about it. A stated number is also how a wrong one gets
      noticed: 'from 0.0s' on a clip that plainly starts later is visible, where a
@@ -610,7 +741,8 @@ function schedulePreview() {
 
 function placePreview() {
   if (busy || !ctx) return;
-  var trackIndex = parseInt($('track').value, 10);
+  var to = destination();
+  if (!to) return;
   var workdir = path.join(os.tmpdir(), 'autocaption_preview_' + Date.now())
     .replace(/\\/g, '/');
 
@@ -631,11 +763,12 @@ function placePreview() {
     if ($('font').value) args.push('--font', $('font').value);
     if (RESOLVE) args.push('--target', 'textplus', '--width', String(ctx.width),
                            '--highlight', $('highlight').checked ? 'on' : 'off');
+    if (to.voices.length) args.push('--voices', writeVoices(to.voices, workdir));
     return python(args);
   }).then(function (out) {
     var d = JSON.parse(out);
     say('preview: ' + d.font_size + ' px, outline ' + d.stroke + ', ' + d.fits);
-    return host('acPlace(' + JSON.stringify(d.manifest) + ', ' + trackIndex + ')');
+    return host('acPlace(' + JSON.stringify(d.manifest) + ', ' + to.track + ')');
   }).then(function (r) {
     if (!r.ok) throw new Error(r.error);
     adoptTrack(r);
@@ -1113,8 +1246,10 @@ function generate() {
 function startGenerate() {
   if (busy || !ctx) return;
 
-  var trackIndex = parseInt($('track').value, 10);
   var source = $('source').value;
+  var to = destination();
+  if (!to) return;
+  var voices = to.voices, trackIndex = to.track;
   if (source === 'selection' && !ctx.selectedClip) {
     setStatus(RESOLVE ? 'No clip under the playhead. Park it on the clip to caption.'
                       : 'Select a clip in the timeline first.', 'err');
@@ -1138,24 +1273,31 @@ function startGenerate() {
         if (!r.ok) throw new Error(r.error);
         return r.path;
       });
+  } else if (byVoice()) {
+    setStatus('Rendering each voice on its own...');
+    media = renderVoices(voices, workdir);
   }
 
   media.then(function (mediaPath) {
-    say('source: ' + path.basename(mediaPath));
+    for (var v = 0; v < voices.length; v++) say('voice: ' + voices[v].name);
+    if (!voices.length) say('source: ' + path.basename(mediaPath));
     var font = $('font').value;
     var args = [
       EXT + '/tools/run_job.py',
-      '--media', mediaPath,
+      voices.length ? '--voices' : '--media', mediaPath,
       '--workdir', workdir,
       '--srt', srt,
       '--mode', $('mode').value,
       '--case', $('case').value,
+      '--names', $('names').value,
+      '--stars', $('stars').checked ? 'on' : 'off',
       '--fps', String(ctx.fps),
       '--template', $('template').value,
+      '--width', String(ctx.width),
       '--height', String(ctx.height)
     ].concat(styleArgs());
     if (font) args.push('--font', font);
-    if (RESOLVE) args.push('--target', 'textplus', '--width', String(ctx.width),
+    if (RESOLVE) args.push('--target', 'textplus',
                            '--highlight', $('highlight').checked ? 'on' : 'off');
     /* Only for a timeline clip. The mixdown IS the sequence, so its defaults of
        0 are correct there and passing them would just be noise. */
@@ -1212,7 +1354,7 @@ function startGenerate() {
 /* ---- wiring -------------------------------------------------------------- */
 
 $('go').onclick = generate;
-$('recheck').onclick = loadContext;
+$('recheck').onclick = function () { setStatus(''); loadContext(); };
 /* Places a strip of captions, each adding exactly ONE variable, and reuses
    acPlace() to do it -- the matrix is just a manifest, so it needs no host code
    of its own.
@@ -1283,6 +1425,7 @@ $('bisect').onclick = function () {
   });
 };
 $('source').onchange = function () {
+  showSource();
   if (RESOLVE && !busy && $('source').value === 'selection') {
     refreshSelection().then(updateHint, updateHint);
   } else {
@@ -1348,6 +1491,10 @@ for (var s = 0; s < ALL_CONTROLS.length; s++) {
 $('stroke').onchange = function () { renderControls(); schedulePreview(); };
 $('highlight').onchange = function () { schedulePreview(); };
 $('look').onclick = function () { if (!busy) applyLook(); };
+$('names').value = remembered('names', '');
+$('names').onchange = function () { remember('names', $('names').value); };
+$('stars').checked = remembered('stars', false);
+$('stars').onchange = function () { remember('stars', $('stars').checked); };
 restorePop();
 renderControls();
 
@@ -1358,6 +1505,7 @@ if (RESOLVE) {
      controls are not shown rather than shown dead. */
   $('source').options[0].textContent = 'Whole timeline';
   $('source').options[1].textContent = 'Clip under playhead';
+  $('source').appendChild(choice('voices', 'Voice tracks, a colour each'));
   $('bisect').hidden = true;
   $('existing').hidden = true;
   /* The yellow spoken word is a Text+ comp; a .mogrt caption has none. */

@@ -40,6 +40,8 @@ import subprocess
 import sys
 import time
 import traceback
+from collections import Counter, namedtuple
+from contextlib import contextmanager
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -79,6 +81,10 @@ HIGHLIGHT_MERGE = "HighlightMerge"
 # Written into the comp of every caption this panel places (Fusion comp data,
 # saved with the project): the one thing that makes a clip the panel's to clear.
 CAPTION_MARK = "AutoCaption.caption"
+
+CAPTIONS_OF = "%s captions"
+PREVIEW = "Preview"
+Layer = namedtuple("Layer", "name track items")
 
 NTSC = ((23.976, 24000), (29.97, 30000), (47.952, 48000), (59.94, 60000), (119.88, 120000))
 
@@ -585,7 +591,22 @@ def ac_context(resolve):
             "project": s.project.GetName(), "fps": s.fps, "width": s.width,
             "height": s.height, "duration": (s.end - s.start) / s.fps,
             "projectPath": "", "srtDir": srt_dir(s), "selectedClip": clip_under_playhead(s),
-            "tracks": tracks}
+            "tracks": tracks, "sounds": sound_tracks(tl)}
+
+
+def sound_tracks(tl):
+    found = []
+    audio = range(1, int(tl.GetTrackCount("audio")) + 1)
+    labels = {t: (tl.GetTrackName("audio", t) or "").strip() for t in audio}
+    used = Counter(labels.values())
+    for t in audio:
+        if tl.GetItemListInTrack("audio", t):
+            stock = labels[t] in ("", "Audio %d" % t)
+            name = "A%d" % t if stock else labels[t] if used[labels[t]] == 1 else "%s A%d" % (labels[t], t)
+            own = own_track(tl, name)
+            found.append({"track": t, "name": name, "on": "V%d" % own if own else "",
+                          "captions": len(tl.GetItemListInTrack("video", own) or []) if own else 0})
+    return found
 
 
 def clip_under_playhead(s):
@@ -715,6 +736,28 @@ def target_track(tl, track_index):
     t = int(track_index) + 1
     if not 1 <= t <= int(tl.GetTrackCount("video")):
         raise HostError("Track V%d does not exist." % t)
+    return t
+
+
+def own_track(tl, name):
+    wanted = CAPTIONS_OF % name
+    for t in range(1, int(tl.GetTrackCount("video")) + 1):
+        items = tl.GetItemListInTrack("video", t) or []
+        if tl.GetTrackName("video", t) == wanted and all(caption_item(it) for it in items):
+            return t
+    return None
+
+
+def drop_preview(tl):
+    t = own_track(tl, PREVIEW)
+    if t:
+        tl.DeleteTrack("video", t)
+
+
+def new_track(tl, name):
+    t = target_track(tl, -1)
+    if name:
+        tl.SetTrackName("video", t, CAPTIONS_OF % name)
     return t
 
 
@@ -857,84 +900,95 @@ def build_highlight(comp, name, text, switches, wait=None, rgb=None):
         time.sleep(0.05)
 
 
-def ac_place(resolve, manifest_path, track_index):
-    s = Session(resolve)
-    tl, mp = s.timeline, s.media_pool
-    try:
-        with open(manifest_path, encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError) as e:
-        return fail("Could not read manifest: %s" % e)
-    items = data.get("items") or []
-    if not items:
-        return fail("Manifest contains no captions.")
-    style = data.get("style") or {}
-    if data.get("target") != "textplus":
-        return fail("This manifest was built for Premiere, not Resolve.")
+class Placement(object):
+    def __init__(self, s, template, style, position):
+        self.s, self.tl, self.template = s, s.timeline, template
+        self.style, self.position = style, position
+        self.placed, self.made, self.unlocked, self.notes = [], [], [], []
 
-    try:
-        template = find_template(s, data.get("template"))
-        created = track_index is None or int(track_index) < 0
-        t = target_track(tl, track_index)
-    except HostError as e:
-        return fail(e)
+    def track_for(self, name, track_index):
+        found = own_track(self.tl, name) if name else (
+            None if track_index is None or int(track_index) < 0 else target_track(self.tl, track_index))
+        if found:
+            return found
+        self.made.append(new_track(self.tl, name))
+        return self.made[-1]
 
-    locked = bool(tl.GetIsTrackLocked("video", t))
-    if locked:
-        tl.SetTrackLock("video", t, False)   # a locked track blocks the append (AutoSubs)
-    placed = []
-
-    def undo():
-        rolled = rollback(tl, placed)
-        if locked:
-            tl.SetTrackLock("video", t, True)
-        if created:
+    def undo(self):
+        rolled = rollback(self.tl, self.placed)
+        self.lock_again()
+        for t in reversed(self.made):
             try:
-                tl.DeleteTrack("video", t)   # a track made for this run leaves with it
+                self.tl.DeleteTrack("video", t)   # a track made for this run leaves with it
             except Exception:
                 pass
         return rolled
 
-    try:
+    def lock_again(self):
+        while self.unlocked:
+            self.tl.SetTrackLock("video", self.unlocked.pop(), True)
+
+    def note(self, name, text):
+        if text:
+            self.notes.append("%s: %s" % (name, text) if name else text)
+
+    def place(self, layer):
+        s, tl, t, items = self.s, self.tl, layer.track, layer.items
+        if tl.GetIsTrackLocked("video", t):
+            tl.SetTrackLock("video", t, False)   # a locked track blocks the append (AutoSubs)
+            self.unlocked.append(t)
         clear_captions(tl, t)
+        if not items:
+            return
         # Exact, like the timeline's: the template reports "29.970", and a source
         # length computed against the rounded rate comes out a frame short.
         try:
-            tpl_fps = exact_fps(template.GetClipProperty("FPS"))
+            tpl_fps = exact_fps(self.template.GetClipProperty("FPS"))
         except HostError:
             tpl_fps = s.fps
-        tpl_frames = number(template.GetClipProperty("Frames"))
+        tpl_frames = number(self.template.GetClipProperty("Frames"))
         # An EMPTY timeline ends where it starts; bounding by that would drop every
         # caption as "outside the timeline", so it is treated as having no end.
         plan, notes = plan_clips(items, s.fps, s.start, s.end if s.end > s.start else None,
                                  tpl_fps, tpl_frames)
         if not plan:
             raise HostError("No caption falls inside the timeline.")
-        infos = [{"mediaPoolItem": template, "startFrame": 0, "endFrame": p["source"],
+        placed = self.append(plan, items, t)
+        notes += self.write(plan, placed, items, tpl_fps, bool(layer.name))
+        for text in notes:
+            self.note(layer.name, text)
+
+    def append(self, plan, items, t):
+        tl, mp = self.tl, self.s.media_pool
+        infos = [{"mediaPoolItem": self.template, "startFrame": 0, "endFrame": p["source"],
                   "mediaType": 1, "trackIndex": t, "recordFrame": p["record"]} for p in plan]
         got = mp.AppendToTimeline(infos) or []
         if len(got) == len(infos) and all(live(g) for g in got):
-            placed.extend(got)
-        else:
-            # One refused clip can sink the batch; place them one by one, so the
-            # error names the caption that failed. Each is recorded in `placed`
-            # the moment it lands, so a failure part-way rolls back every one.
-            for g in got:
-                if live(g):
-                    tl.DeleteClips([g], False)
-            for p, info in zip(plan, infos):
-                one = mp.AppendToTimeline([info]) or []
-                if not one or not live(one[0]):
-                    raise HostError("Resolve refused caption %d of %d (\"%s\") at %.2fs."
-                                    % (p["i"] + 1, len(items), items[p["i"]]["text"],
-                                       s.seconds(p["record"])))
-                placed.append(one[0])
+            self.placed.extend(got)
+            return got
+        # One refused clip can sink the batch; place them one by one, so the
+        # error names the caption that failed. Each is recorded in `placed`
+        # the moment it lands, so a failure part-way rolls back every one.
+        for g in got:
+            if live(g):
+                tl.DeleteClips([g], False)
+        placed = []
+        for p, info in zip(plan, infos):
+            one = mp.AppendToTimeline([info]) or []
+            if not one or not live(one[0]):
+                raise HostError("Resolve refused caption %d of %d (\"%s\") at %.2fs."
+                                % (p["i"] + 1, len(items), items[p["i"]]["text"],
+                                   self.s.seconds(p["record"])))
+            placed.append(one[0])
+            self.placed.append(one[0])
+        return placed
 
+    def write(self, plan, placed, items, tpl_fps, coloured):
+        s, style, notes = self.s, self.style, []
         first_tool = None
         fill = None
         tpl_center = None
         tpl_outline = False
-        position = data.get("position")
         highlight = bool(style.get("highlight"))
         unlit, unmarked = [], 0
         for n, (p, item) in enumerate(zip(plan, placed)):
@@ -955,11 +1009,8 @@ def ac_place(resolve, manifest_path, track_index):
                 except Exception:
                     tpl_outline = False
             src = items[p["i"]]
-            # An item may carry its own position, fill and spoken-word colour (a second
-            # speaker, or a caption moved clear of the picture). The panel's own manifests
-            # never do, so the panel behaves the same either way.
             ifill = tuple(src["fill"]) if src.get("fill") else None
-            inputs = textplus_inputs(style, s.height, src.get("position") or position, tpl_center,
+            inputs = textplus_inputs(style, s.height, src.get("position") or self.position, tpl_center,
                                      src.get("font_size"), ifill or fill, tpl_outline)
             if ifill:
                 inputs.update({"Red1": ifill[0], "Green1": ifill[1], "Blue1": ifill[2]})
@@ -970,7 +1021,8 @@ def ac_place(resolve, manifest_path, track_index):
                     continue
                 switches = word_switches(src["words"], p["record"], p["length"], s.fps,
                                          s.start, tpl_fps)
-                problem = build_highlight(comp, tool_name(tool), src["text"], switches, rgb=src.get("highlight_rgb"))
+                problem = build_highlight(comp, tool_name(tool), src["text"], switches,
+                                          rgb=src.get("highlight_rgb"))
                 if problem:
                     unlit.append((p, problem))
             elif comp.FindTool(HIGHLIGHT_TOOL):
@@ -994,22 +1046,54 @@ def ac_place(resolve, manifest_path, track_index):
             notes.append("%d caption(s) could not be marked as this panel's, so a later "
                          "run will refuse to replace them" % unmarked)
         if highlight:
-            text = ("Yellow spoken word: %d of %d captions, each read back at every "
-                    "word change" % (len(placed) - len(unlit), len(placed)))
+            text = ("%s: %d of %d captions, each read back at every word change"
+                    % ("Lit spoken word" if coloured else "Yellow spoken word",
+                       len(placed) - len(unlit), len(placed)))
             if unlit:
                 p, problem = unlit[0]
                 text += "; %d without it, first #%d \"%s\": %s" % (
                     len(unlit), p["i"] + 1, items[p["i"]]["text"], problem)
             notes.append(text)
+        return notes
+
+
+def ac_place(resolve, manifest_path, track_index):
+    s = Session(resolve)
+    try:
+        with open(manifest_path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError) as e:
+        return fail("Could not read manifest: %s" % e)
+    items = data.get("items") or []
+    if not items:
+        return fail("Manifest contains no captions.")
+    if data.get("target") != "textplus":
+        return fail("This manifest was built for Premiere, not Resolve.")
+    voices = data.get("voices") or [None]
+    try:
+        run = Placement(s, find_template(s, data.get("template")), data.get("style") or {},
+                        data.get("position"))
     except HostError as e:
-        return fail(e, rolledBack=undo())
+        return fail(e)
+
+    tracks = []
+    try:
+        if voices[0] and voices != [PREVIEW]:
+            drop_preview(s.timeline)
+        for k, name in enumerate(voices):
+            said = [it for it in items if it.get("voice") == k] if name else items
+            if said or own_track(s.timeline, name):
+                tracks.append(run.track_for(name, track_index))
+                run.place(Layer(name, tracks[-1], said))
+    except HostError as e:
+        return fail(e, rolledBack=run.undo())
     except Exception as e:
-        return fail("%s: %s" % (type(e).__name__, e), rolledBack=undo(),
+        return fail("%s: %s" % (type(e).__name__, e), rolledBack=run.undo(),
                     detail=traceback.format_exc()[-800:])
-    if locked:
-        tl.SetTrackLock("video", t, True)
-    return {"ok": True, "placed": len(placed), "track": "V%d" % t, "trackIndex": t - 1,
-            "notes": [n for n in notes if n]}
+    run.lock_again()
+    return {"ok": True, "placed": len(run.placed),
+            "track": " and ".join("V%d" % t for t in tracks),
+            "trackIndex": -1 if voices[0] else tracks[0] - 1, "notes": run.notes}
 
 
 def describe_style(tool):
@@ -1048,20 +1132,46 @@ def ac_playhead(resolve):
 
 
 def ac_render_audio(resolve, out_path):
-    """Render the whole timeline's audio to a WAV at `out_path`.
+    with audio_renders(resolve, Session(resolve)) as render:
+        return {"ok": True, "path": render(out_path)}
 
-    The render runs from the Deliver page and borrows the user's render settings,
+
+def ac_render_voices(resolve, folder, tracks):
+    s = Session(resolve)
+    paths = []
+    with audio_renders(resolve, s) as render:
+        for track in tracks:
+            with heard_alone(s.timeline, int(track)):
+                paths.append(render(os.path.join(folder, "voice_%d.wav" % track)))
+    return {"ok": True, "paths": paths}
+
+
+@contextmanager
+def heard_alone(tl, track):
+    before = [bool(tl.GetIsTrackEnabled("audio", t))
+              for t in range(1, int(tl.GetTrackCount("audio")) + 1)]
+    try:
+        for t in range(1, len(before) + 1):
+            tl.SetTrackEnable("audio", t, t == track)
+        if any(bool(tl.GetIsTrackEnabled("audio", t)) != (t == track)
+               for t in range(1, len(before) + 1)):
+            raise HostError("Resolve would not mute the other audio tracks, so audio track "
+                            "%d cannot be heard alone." % track)
+        yield
+    finally:
+        for t, on in enumerate(before, 1):
+            tl.SetTrackEnable("audio", t, on)
+
+
+@contextmanager
+def audio_renders(resolve, s):
+    """The render runs from the Deliver page and borrows the user's render settings,
     so everything it touches is put back: the settings via a temporary preset, the
     page, the In/Out marks (switching to Deliver resets them) and the queue. All
     three are AutoSubs' findings."""
-    s = Session(resolve)
     project, tl = s.project, s.timeline
     if project.IsRenderingInProgress():
-        return fail("Resolve is already rendering. Wait for it to finish.")
-    target_dir = os.path.normpath(os.path.dirname(out_path))
-    name = os.path.splitext(os.path.basename(out_path))[0]
-    if not os.path.isdir(target_dir):
-        os.makedirs(target_dir)
+        raise HostError("Resolve is already rendering. Wait for it to finish.")
     page = resolve.GetCurrentPage()
     try:
         marks = tl.GetMarkInOut()
@@ -1071,43 +1181,11 @@ def ac_render_audio(resolve, out_path):
         marks, marks_read = {}, False      # unknown marks are left alone, never cleared
     backup = "AutoCaption-backup-%d" % int(time.time())
     saved = False
-    job = None
     try:
         saved = bool(project.SaveAsNewRenderPreset(backup))
         resolve.OpenPage("deliver")
-        if not project.LoadRenderPreset("Audio Only"):
-            project.SetCurrentRenderFormatAndCodec("wav", "LinearPCM")
-        project.SetRenderSettings({
-            "SelectAllFrames": True, "TargetDir": target_dir, "CustomName": name,
-            "ExportVideo": False, "ExportAudio": True,
-            "AudioBitDepth": 16, "AudioSampleRate": 48000,
-        })
-        job = project.AddRenderJob()
-        if not job:
-            return fail("Resolve would not queue the audio render.")
-        if not project.StartRendering([job], isInteractiveMode=False):
-            time.sleep(0.5)
-            if not project.StartRendering([job], isInteractiveMode=False):
-                return fail("Resolve would not start the audio render.")
-        t0 = time.time()
-        while project.IsRenderingInProgress():
-            if time.time() - t0 > 3600:
-                project.StopRendering()
-                return fail("The audio render took over an hour and was stopped.")
-            time.sleep(0.25)
-        status = project.GetRenderJobStatus(job) or {}
-        produced = [os.path.join(target_dir, f) for f in os.listdir(target_dir)
-                    if f.lower().startswith(name.lower()) and f.lower().endswith(".wav")]
-        if not produced:
-            return fail("The audio render finished without a WAV (%s)." %
-                        (status.get("JobStatus") or "no status"))
-        return {"ok": True, "path": produced[0].replace("\\", "/")}
+        yield lambda out_path: render_audio(project, out_path)
     finally:
-        if job:
-            try:
-                project.DeleteRenderJob(job)
-            except Exception:
-                pass
         if saved:
             try:
                 project.LoadRenderPreset(backup)
@@ -1120,6 +1198,48 @@ def ac_render_audio(resolve, out_path):
             resolve.OpenPage(page or "edit")
         except Exception:
             pass
+
+
+def render_audio(project, out_path):
+    target_dir = os.path.normpath(os.path.dirname(out_path))
+    name = os.path.splitext(os.path.basename(out_path))[0]
+    if not os.path.isdir(target_dir):
+        os.makedirs(target_dir)
+    job = None
+    try:
+        if not project.LoadRenderPreset("Audio Only"):
+            project.SetCurrentRenderFormatAndCodec("wav", "LinearPCM")
+        project.SetRenderSettings({
+            "SelectAllFrames": True, "TargetDir": target_dir, "CustomName": name,
+            "ExportVideo": False, "ExportAudio": True,
+            "AudioBitDepth": 16, "AudioSampleRate": 48000,
+        })
+        job = project.AddRenderJob()
+        if not job:
+            raise HostError("Resolve would not queue the audio render.")
+        if not project.StartRendering([job], isInteractiveMode=False):
+            time.sleep(0.5)
+            if not project.StartRendering([job], isInteractiveMode=False):
+                raise HostError("Resolve would not start the audio render.")
+        t0 = time.time()
+        while project.IsRenderingInProgress():
+            if time.time() - t0 > 3600:
+                project.StopRendering()
+                raise HostError("The audio render took over an hour and was stopped.")
+            time.sleep(0.25)
+        status = project.GetRenderJobStatus(job) or {}
+        produced = [os.path.join(target_dir, f) for f in os.listdir(target_dir)
+                    if f.lower().startswith(name.lower()) and f.lower().endswith(".wav")]
+        if not produced:
+            raise HostError("The audio render finished without a WAV (%s)." %
+                            (status.get("JobStatus") or "no status"))
+        return produced[0].replace("\\", "/")
+    finally:
+        if job:
+            try:
+                project.DeleteRenderJob(job)
+            except Exception:
+                pass
 
 
 def restore_marks(tl, marks):
@@ -1148,6 +1268,7 @@ CALLS = {
     "acContext": ac_context,
     "acTemplates": ac_templates,
     "acRenderAudio": ac_render_audio,
+    "acRenderVoices": ac_render_voices,
     "acPlace": ac_place,
     "acClearTrack": ac_clear_track,
     "acPlayheadJSON": ac_playhead,

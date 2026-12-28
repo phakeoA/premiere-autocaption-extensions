@@ -36,6 +36,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import resolve_host as rh          # noqa: E402
 import run_job                     # noqa: E402
 import style_mogrt                 # noqa: E402
+import turns                       # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MAIN_JS = os.path.join(ROOT, "js", "main.js")
@@ -294,6 +295,7 @@ class Timeline(object):
         self.video, self.audio = {1: [], 2: []}, {1: []}
         self.locks, self.lock_log, self.tc = set(), [], "01:00:00:00"
         self.mark_log = []
+        self.names, self.muted, self.stuck = {}, set(), False
 
     def GetName(self):
         return "Timeline 1"
@@ -320,10 +322,19 @@ class Timeline(object):
         return list(self._pool(kind).get(t, []))
 
     def GetTrackName(self, kind, t):
-        return "Video %d" % t if kind == "video" else "Audio %d" % t
+        return self.names.get((kind, t)) or ("Video %d" % t if kind == "video" else "Audio %d" % t)
+
+    def SetTrackName(self, kind, t, name):
+        self.names[kind, t] = name
+        return True
 
     def GetIsTrackEnabled(self, kind, t):
-        return True
+        return (kind, t) not in self.muted
+
+    def SetTrackEnable(self, kind, t, on):
+        if not self.stuck:
+            (self.muted.discard if on else self.muted.add)((kind, t))
+        return not self.stuck
 
     def AddTrack(self, kind, *rest):
         pool = self._pool(kind)
@@ -335,6 +346,9 @@ class Timeline(object):
         if t not in pool:
             return False
         rows = [pool[k] for k in sorted(pool) if k != t]
+        kept = {k - (k > t): name for (own, k), name in self.names.items() if own == kind and k != t}
+        self.names = {key: name for key, name in self.names.items() if key[0] != kind}
+        self.names.update({(kind, k): name for k, name in kept.items()})
         pool.clear()
         for k, row in enumerate(rows, 1):
             pool[k] = row
@@ -423,6 +437,7 @@ class MediaPool(object):
 class Project(object):
     def __init__(self, tl, pool):
         self.tl, self.pool = tl, pool
+        self.presets, self.jobs, self.heard, self.renders = ["Audio Only"], [], [], 99
 
     def GetCurrentTimeline(self):
         return self.tl
@@ -436,10 +451,57 @@ class Project(object):
     def GetName(self):
         return "Project"
 
+    def IsRenderingInProgress(self):
+        return False
+
+    def SaveAsNewRenderPreset(self, name):
+        self.presets.append(name)
+        return True
+
+    def LoadRenderPreset(self, name):
+        return name in self.presets
+
+    def DeleteRenderPreset(self, name):
+        self.presets.remove(name)
+        return True
+
+    def SetCurrentRenderFormatAndCodec(self, kind, codec):
+        return True
+
+    def SetRenderSettings(self, settings):
+        self.settings = dict(settings)
+        return True
+
+    def AddRenderJob(self):
+        self.jobs.append(len(self.heard) + 1)
+        return self.jobs[-1]
+
+    def StartRendering(self, jobs, isInteractiveMode=False):
+        if len(self.heard) >= self.renders:
+            return False
+        self.heard.append([t for t in sorted(self.tl.audio) if self.tl.GetIsTrackEnabled("audio", t)])
+        name = os.path.join(self.settings["TargetDir"], self.settings["CustomName"] + ".wav")
+        with open(name, "wb"):
+            return True
+
+    def GetRenderJobStatus(self, job):
+        return {"JobStatus": "Complete"}
+
+    def DeleteRenderJob(self, job):
+        self.jobs.remove(job)
+        return True
+
 
 class Resolve(object):
     def __init__(self, project):
-        self.project = project
+        self.project, self.page = project, "edit"
+
+    def GetCurrentPage(self):
+        return self.page
+
+    def OpenPage(self, page):
+        self.page = page
+        return True
 
     def GetProjectManager(self):
         return self
@@ -893,6 +955,134 @@ def check_place(workdir):
     ok(c.get("srtDir") == "D:/rec", "the .srt goes beside the footage")
 
 
+WHITE, PINK, YELLOW = [1, 1, 1], [1, 0.41, 0.71], [1, 0.8667, 0]
+VOICES = [{"name": "Ann", "track": 1, "fill": WHITE, "spoken": YELLOW},
+          {"name": "Ben", "track": 3, "fill": PINK, "spoken": WHITE}]
+
+
+def two_voices(**pool_args):
+    tl, pool, resolve = world(**pool_args)
+    tl.audio[2] = [Item(108000, 3600, pool=FOOTAGE, name="music")]
+    tl.audio[3] = [Item(108000, 3600, pool=FOOTAGE, name="ben")]
+    tl.audio[4] = []
+    tl.names["audio", 1], tl.names["audio", 3] = "Ann", "Ben"
+    tl.muted = {("audio", 2)}
+    return tl, pool, resolve
+
+
+def said(voice, text, t0, t1, stops=False):
+    count = len(text.split())
+    return {"voice": voice, "text": text, "t0": t0, "t1": t1, "said": t1, "stops": stops,
+            "starts": [round(t0 + k * (t1 - t0) / count, 3) for k in range(count)]}
+
+
+def voices_manifest(workdir, captions):
+    class Job(object):
+        fps, template, height = 30.0, "mp:tpl-1", 1920
+    Job.workdir = tempfile.mkdtemp(dir=workdir)
+    style, budget = run_job.resolve_style_textplus(1080, 1920, "Arial Black", 6.3, True, 10.5, True)
+    path, items = run_job.build_textplus(Job, turns.share_the_screen(captions), style, budget,
+                                         (0.5, 0.57), 0.0, float("inf"), VOICES)
+    return path, items
+
+
+def voice_preview(workdir):
+    folder = tempfile.mkdtemp(dir=workdir)
+    voices = os.path.join(folder, "voices.json")
+    with open(voices, "w", encoding="utf-8") as f:
+        json.dump(VOICES, f)
+    out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "preview_clip.py"), "--target", "textplus",
+                          "--template", "mp:tpl-1", "--width", "1080", "--height", "1920", "--font", "Arial Black",
+                          "--workdir", folder, "--at", "1", "--voices", voices], capture_output=True, text=True)
+    return json.loads(out.stdout)["manifest"]
+
+
+def check_voices(workdir):
+    tl, pool, resolve = two_voices()
+    sounds = rh.ac_context(resolve)["sounds"]
+    ok([(s["track"], s["name"], s["captions"]) for s in sounds] == [(1, "Ann", 0), (2, "A2", 0), (3, "Ben", 0)],
+       "context lists the audio tracks that hold sound, by their own names: %s" % sounds)
+
+    folder = os.path.join(workdir, "voices")
+    r = rh.ac_render_voices(resolve, folder, [1, 3])
+    project = resolve.project
+    ok(r.get("ok") and project.heard == [[1], [3]] and [os.path.basename(p) for p in r["paths"]]
+       == ["voice_1.wav", "voice_3.wav"], "each voice is rendered with every other track muted: %s" % project.heard)
+    ok(tl.muted == {("audio", 2)} and resolve.page == "edit" and project.jobs == []
+       and project.presets == ["Audio Only"],
+       "...and mutes, page, render queue and presets are back as they were")
+    project.renders = 3
+    ok(raises(rh.ac_render_voices, resolve, folder, [1, 3]) and tl.muted == {("audio", 2)}
+       and project.jobs == [] and resolve.page == "edit",
+       "a render that fails half-way still unmutes every track")
+    tl.stuck = True
+    ok(raises(rh.ac_render_voices, resolve, folder, [1]) and len(project.heard) == 3,
+       "tracks that will not mute stop the run: a mix is never captioned as one voice (known-bad)")
+
+    talk = [said(0, "LOOK AT", 0.5, 1.2), said(0, "THIS", 1.2, 2.0, True), said(0, "WELL", 6.0, 6.5, True),
+            said(1, "NO WAY", 1.5, 2.2), said(1, "REALLY", 2.2, 3.0, True), said(1, "YES", 4.0, 4.5, True)]
+    path, items = voices_manifest(workdir, talk)
+    places = [(i["text"], i.get("position", [0.5, 0.57])[1]) for i in items if i["voice"] == 1]
+    step = run_job.ROW_HEIGHT * 121 / 1920.0
+    ok(all("position" not in i for i in items if i["voice"] == 0)
+       and all(abs(y - (0.57 - step * (text != "YES"))) < 1e-3 for text, y in places),
+       "both talk: the second voice moves up a row for its whole sentence, then back down: %s" % places)
+
+    tl, pool, resolve = two_voices()
+    r = rh.ac_place(resolve, path, -1)
+    rows = {t: [it.comp.tool.inputs["StyledText"] for it in tl.video[t]] for t in (3, 4)}
+    ok(r.get("ok") and rows == {3: ["LOOK AT", "THIS", "WELL"], 4: ["NO WAY", "REALLY", "YES"]}
+       and [tl.GetTrackName("video", t) for t in (3, 4)] == ["Ann captions", "Ben captions"],
+       "each voice gets a track of its own, named after it: %s" % (r.get("error") or r.get("track")))
+    fills = [tuple(tl.video[t][0].comp.tool.inputs["%s1" % c] for c in ("Red", "Green", "Blue")) for t in (3, 4)]
+    ok(fills == [tuple(WHITE), tuple(PINK)], "...in its own colour: %s" % fills)
+    lit = [tl.video[t][0].comp.lua[0] for t in (3, 4)]
+    ok("h.Red1 = 1; h.Green1 = 0.8667; h.Blue1 = 0;" in lit[0] and "h.Red1 = 1; h.Green1 = 1; h.Blue1 = 1;" in lit[1],
+       "...with its own colour for the spoken word")
+    ok(any(n.startswith("Ben: Lit spoken word: 3 of 3") for n in r["notes"]),
+       "...read back for each voice: %s" % [n for n in r["notes"] if "spoken" in n])
+
+    waiting = [(s["name"], s["on"], s["captions"]) for s in rh.ac_context(resolve)["sounds"]]
+    ok(waiting == [("Ann", "V3", 3), ("A2", "", 0), ("Ben", "V4", 3)],
+       "context says which captions each voice's next run would replace: %s" % waiting)
+
+    before = tl.video[3] + tl.video[4]
+    r = rh.ac_place(resolve, voices_manifest(workdir, [c for c in talk if c["voice"] == 0])[0], -1)
+    ok(r.get("ok") and tl.GetTrackCount("video") == 4 and len(tl.video[3]) == 3 and tl.video[4] == []
+       and not any(it in tl.video[3] for it in before),
+       "a second run replaces both tracks and adds none, also when a voice has gone quiet")
+
+    tl, pool, resolve = two_voices()
+    rh.ac_place(resolve, path, -1)
+    finished = tl.video[3] + tl.video[4]
+    previews = [rh.ac_place(resolve, voice_preview(workdir), -1) for _ in range(2)]
+    ok([r.get("track") for r in previews] == ["V5", "V5"] and len(tl.video[5]) == 1
+       and tl.video[3] + tl.video[4] == finished,
+       "a preview gets a track of its own and leaves finished captions alone: %s" % [r.get("track") for r in previews])
+    r = rh.ac_place(resolve, path, -1)
+    ok(r.get("ok") and tl.GetTrackCount("video") == 4 and r["track"] == "V3 and V4",
+       "...and the next run takes the preview away: %s" % r.get("track"))
+
+    tl, pool, resolve = two_voices()
+    tl.names["audio", 3] = "Ann"
+    twins = [s["name"] for s in rh.ac_context(resolve)["sounds"]]
+    ok(twins == ["Ann A1", "A2", "Ann A3"], "audio tracks with the same name stay apart: %s" % twins)
+
+    tl, pool, resolve = two_voices()
+    tl.AddTrack("video")
+    tl.names["video", 3] = "Ann captions"
+    tl.video[3] = [Item(108000, 60, pool=FOOTAGE)]
+    r = rh.ac_place(resolve, path, -1)
+    ok(r.get("ok") and len(tl.video[3]) == 1 and r["track"] == "V4 and V5",
+       "a track with the right name that holds footage is left alone (%s)" % r.get("track"))
+
+    tl, pool, resolve = two_voices(refuse={108000 + 45})
+    r = rh.ac_place(resolve, path, -1)
+    ok(not r.get("ok") and "NO WAY" in r.get("error", "") and tl.GetTrackCount("video") == 2
+       and r.get("rolledBack") == 3, "a refused caption of the second voice takes both new tracks away again: %s"
+       % r.get("error"))
+
+
 # ---------------------------------------------------------------------------
 # 3. the Resolve manifests
 # ---------------------------------------------------------------------------
@@ -1016,6 +1206,7 @@ def main():
         check_pure()
         check_place(workdir)
         check_place_highlight(workdir)
+        check_voices(workdir)
         check_manifests(workdir)
         check_bridge()
         check_pipe()

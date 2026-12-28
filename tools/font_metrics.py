@@ -267,6 +267,9 @@ class LineBudget(object):
 
     fits = __call__
 
+    def narrowed(self, share):
+        return LineBudget(self.font, self.size, self.limit * share, self.tracking)
+
     def width(self, text):
         return self.font.width(text, self.size, self.tracking)
 

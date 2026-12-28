@@ -232,6 +232,10 @@ function acRenderAudio(outPath) {
     }
 }
 
+function acRenderVoices() {
+    return acFail("A colour for each voice works in DaVinci Resolve only.");
+}
+
 /* ---- track ownership ----------------------------------------------------- */
 
 function acClearTrack(trackIndex) {
