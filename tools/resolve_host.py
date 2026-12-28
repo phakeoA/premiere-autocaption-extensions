@@ -82,8 +82,13 @@ HIGHLIGHT_MERGE = "HighlightMerge"
 # saved with the project): the one thing that makes a clip the panel's to clear.
 CAPTION_MARK = "AutoCaption.caption"
 
-CAPTIONS_OF = "%s captions"
+CAPTIONS, CAPTIONS_OF = "Captions", "%s captions"
+WORKING_PAGE = "edit"
+PAGE_OPENS_WITHIN, RENDER_STARTS_WITHIN, RENDER_POLL = 10, 20, 0.25
+Settling = namedtuple("Settling", "within holds")
+AFTER_PLACING, AFTER_RENDER, VIEW_POLL = Settling(1, 0), Settling(5, 0.6), 0.05
 PREVIEW = "Preview"
+NEW_TRACK = -1
 Layer = namedtuple("Layer", "name track items")
 
 NTSC = ((23.976, 24000), (29.97, 30000), (47.952, 48000), (59.94, 60000), (119.88, 120000))
@@ -583,6 +588,8 @@ def ac_context(resolve):
             note = " (empty)"
         elif keep:
             note = " (%d clips, not captions: never cleared)" % len(items)
+        elif label == CAPTIONS_OF % PREVIEW:
+            note = " (the next run removes it)"
         else:
             note = " (%d captions, will be replaced)" % len(items)
         tracks.append({"index": t - 1, "name": name, "clips": len(items),
@@ -591,7 +598,19 @@ def ac_context(resolve):
             "project": s.project.GetName(), "fps": s.fps, "width": s.width,
             "height": s.height, "duration": (s.end - s.start) / s.fps,
             "projectPath": "", "srtDir": srt_dir(s), "selectedClip": clip_under_playhead(s),
-            "tracks": tracks, "sounds": sound_tracks(tl)}
+            "tracks": tracks, "usualTrack": usual_track(tl), "sounds": sound_tracks(tl)}
+
+
+def usual_track(tl):
+    t = int(tl.GetTrackCount("video"))
+    if t and t == own_track(tl, PREVIEW):
+        t -= 1
+    if not t:
+        return NEW_TRACK
+    items, label = tl.GetItemListInTrack("video", t) or [], tl.GetTrackName("video", t) or ""
+    unnamed = label in ("", "Video %d" % t)
+    free = unnamed or label == CAPTIONS or not (items or label.endswith(CAPTIONS_OF % ""))
+    return t - 1 if free and all(caption_item(it) for it in items) else NEW_TRACK
 
 
 def sound_tracks(tl):
@@ -649,14 +668,17 @@ def clip_under_playhead(s):
 
 def srt_dir(s):
     """Where a whole-timeline .srt goes: Resolve projects live in a database, not a
-    file, so beside the footage -- the folder of the first clip with a file."""
+    file, so beside the footage -- the folder the first track with files shows most."""
     tl = s.timeline
     for kind in ("video", "audio"):
         for t in range(1, int(tl.GetTrackCount(kind)) + 1):
+            frames = Counter()
             for it in tl.GetItemListInTrack(kind, t) or []:
                 path = file_path(it)
                 if path:
-                    return os.path.dirname(path).replace("\\", "/")
+                    frames[os.path.dirname(path).replace("\\", "/")] += it.GetDuration()
+            if frames:
+                return frames.most_common(1)[0][0]
     return os.path.join(os.path.expanduser("~"), "Videos").replace("\\", "/")
 
 
@@ -748,16 +770,19 @@ def own_track(tl, name):
     return None
 
 
-def drop_preview(tl):
-    t = own_track(tl, PREVIEW)
-    if t:
-        tl.DeleteTrack("video", t)
+def drop_preview(tl, chosen):
+    preview = own_track(tl, PREVIEW)
+    if not preview:
+        return chosen
+    tl.DeleteTrack("video", preview)
+    if chosen == preview - 1:
+        return NEW_TRACK
+    return chosen - 1 if chosen >= preview else chosen
 
 
 def new_track(tl, name):
     t = target_track(tl, -1)
-    if name:
-        tl.SetTrackName("video", t, CAPTIONS_OF % name)
+    tl.SetTrackName("video", t, CAPTIONS_OF % name if name else CAPTIONS)
     return t
 
 
@@ -1057,8 +1082,75 @@ class Placement(object):
         return notes
 
 
+def show_page(resolve, page):
+    if resolve.GetCurrentPage() == page:
+        return
+    resolve.OpenPage(page)
+    give_up = time.time() + PAGE_OPENS_WITHIN
+    while resolve.GetCurrentPage() != page and time.time() < give_up:
+        time.sleep(0.05)
+
+
+def view_of(tl):
+    try:
+        marks = tl.GetMarkInOut()
+    except Exception:
+        marks = None
+    ends = {kind: (m.get("in"), m.get("out")) for kind, m in marks.items()} if isinstance(marks, dict) else {}
+    return tl.GetCurrentTimecode(), ends
+
+
+def set_view(tl, view):
+    spot, marks = view
+    for kind, (first, last) in marks.items():
+        tl.ClearMarkInOut(kind)
+        if (first, last) != (None, None):
+            tl.SetMarkInOut(first, last, kind)
+    if spot:
+        tl.SetCurrentTimecode(spot)
+
+
+def view_holds(tl, view, settling):
+    began = right_since = time.time()
+    while time.time() - began < settling.within:
+        if view_of(tl) != view:
+            set_view(tl, view)
+            right_since = time.time()
+        elif time.time() - right_since >= settling.holds:
+            return True
+        time.sleep(VIEW_POLL)
+    return False
+
+
+def put_back(resolve, tl, page, view, settling):
+    try:
+        show_page(resolve, WORKING_PAGE)
+        held = view_holds(tl, view, settling)
+        show_page(resolve, page or WORKING_PAGE)
+        return held
+    except Exception:
+        return False
+
+
+def with_view_kept(resolve, settling, job):
+    s, page = Session(resolve), resolve.GetCurrentPage()
+    if not s.timeline.GetCurrentTimecode():
+        show_page(resolve, WORKING_PAGE)
+    view = view_of(s.timeline)
+    try:
+        reply = job(s)
+    finally:
+        held = put_back(resolve, s.timeline, page, view, settling)
+    if not held:
+        reply["notes"] = (reply.get("notes") or []) + ["Resolve did not put the playhead and the In/Out marks back."]
+    return reply
+
+
 def ac_place(resolve, manifest_path, track_index):
-    s = Session(resolve)
+    return with_view_kept(resolve, AFTER_PLACING, lambda s: place_manifest(s, manifest_path, track_index))
+
+
+def place_manifest(s, manifest_path, track_index):
     try:
         with open(manifest_path, encoding="utf-8") as fh:
             data = json.load(fh)
@@ -1078,8 +1170,8 @@ def ac_place(resolve, manifest_path, track_index):
 
     tracks = []
     try:
-        if voices[0] and voices != [PREVIEW]:
-            drop_preview(s.timeline)
+        if voices != [PREVIEW]:
+            track_index = drop_preview(s.timeline, NEW_TRACK if track_index is None else int(track_index))
         for k, name in enumerate(voices):
             said = [it for it in items if it.get("voice") == k] if name else items
             if said or own_track(s.timeline, name):
@@ -1132,53 +1224,57 @@ def ac_playhead(resolve):
 
 
 def ac_render_audio(resolve, out_path):
-    with audio_renders(resolve, Session(resolve)) as render:
-        return {"ok": True, "path": render(out_path)}
+    def job(s):
+        with audio_renders(resolve, s) as render:
+            return {"ok": True, "path": render(out_path)}
+    return with_view_kept(resolve, AFTER_RENDER, job)
 
 
 def ac_render_voices(resolve, folder, tracks):
-    s = Session(resolve)
-    paths = []
-    with audio_renders(resolve, s) as render:
-        for track in tracks:
-            with heard_alone(s.timeline, int(track)):
-                paths.append(render(os.path.join(folder, "voice_%d.wav" % track)))
-    return {"ok": True, "paths": paths}
+    def job(s):
+        paths = []
+        with audio_renders(resolve, s) as render:
+            for track in tracks:
+                with heard_alone(resolve, s.timeline, int(track)):
+                    paths.append(render(os.path.join(folder, "voice_%d.wav" % track)))
+        return {"ok": True, "paths": paths}
+    return with_view_kept(resolve, AFTER_RENDER, job)
+
+
+def audio_switches(tl):
+    return [bool(tl.GetIsTrackEnabled("audio", t)) for t in range(1, int(tl.GetTrackCount("audio")) + 1)]
+
+
+def switch_audio(resolve, tl, wanted):
+    show_page(resolve, WORKING_PAGE)
+    for t, on in enumerate(wanted, 1):
+        tl.SetTrackEnable("audio", t, on)
+    return [t for t, (on, now) in enumerate(zip(wanted, audio_switches(tl)), 1) if on != now]
 
 
 @contextmanager
-def heard_alone(tl, track):
-    before = [bool(tl.GetIsTrackEnabled("audio", t))
-              for t in range(1, int(tl.GetTrackCount("audio")) + 1)]
+def heard_alone(resolve, tl, track):
+    before = audio_switches(tl)
     try:
-        for t in range(1, len(before) + 1):
-            tl.SetTrackEnable("audio", t, t == track)
-        if any(bool(tl.GetIsTrackEnabled("audio", t)) != (t == track)
-               for t in range(1, len(before) + 1)):
+        if switch_audio(resolve, tl, [t == track for t in range(1, len(before) + 1)]):
             raise HostError("Resolve would not mute the other audio tracks, so audio track "
                             "%d cannot be heard alone." % track)
+        show_page(resolve, "deliver")
         yield
     finally:
-        for t, on in enumerate(before, 1):
-            tl.SetTrackEnable("audio", t, on)
+        wrong = switch_audio(resolve, tl, before)
+        if wrong:
+            raise HostError("Resolve did not put back the mute of audio track %s. Please set it by hand."
+                            % ", ".join(str(t) for t in wrong))
 
 
 @contextmanager
 def audio_renders(resolve, s):
     """The render runs from the Deliver page and borrows the user's render settings,
-    so everything it touches is put back: the settings via a temporary preset, the
-    page, the In/Out marks (switching to Deliver resets them) and the queue. All
-    three are AutoSubs' findings."""
-    project, tl = s.project, s.timeline
+    so it puts back the settings, via a temporary preset, and the queue."""
+    project = s.project
     if project.IsRenderingInProgress():
         raise HostError("Resolve is already rendering. Wait for it to finish.")
-    page = resolve.GetCurrentPage()
-    try:
-        marks = tl.GetMarkInOut()
-        marks = marks if isinstance(marks, dict) else {}
-        marks_read = True
-    except Exception:
-        marks, marks_read = {}, False      # unknown marks are left alone, never cleared
     backup = "AutoCaption-backup-%d" % int(time.time())
     saved = False
     try:
@@ -1192,12 +1288,11 @@ def audio_renders(resolve, s):
                 project.DeleteRenderPreset(backup)
             except Exception:
                 pass
-        if marks_read:
-            restore_marks(tl, marks)
-        try:
-            resolve.OpenPage(page or "edit")
-        except Exception:
-            pass
+
+
+def has_ended(project, job):
+    status = project.GetRenderJobStatus(job) or {}
+    return status.get("CompletionPercentage") == 100 or status.get("JobStatus") in ("Failed", "Cancelled")
 
 
 def render_audio(project, out_path):
@@ -1222,12 +1317,16 @@ def render_audio(project, out_path):
             if not project.StartRendering([job], isInteractiveMode=False):
                 raise HostError("Resolve would not start the audio render.")
         t0 = time.time()
-        while project.IsRenderingInProgress():
+        while project.IsRenderingInProgress() or (time.time() - t0 < RENDER_STARTS_WITHIN
+                                                  and not has_ended(project, job)):
             if time.time() - t0 > 3600:
                 project.StopRendering()
                 raise HostError("The audio render took over an hour and was stopped.")
-            time.sleep(0.25)
+            time.sleep(RENDER_POLL)
         status = project.GetRenderJobStatus(job) or {}
+        if status.get("CompletionPercentage", 100) < 100:
+            raise HostError("The audio render stopped before its end (%s)." %
+                            (status.get("JobStatus") or "no status"))
         produced = [os.path.join(target_dir, f) for f in os.listdir(target_dir)
                     if f.lower().startswith(name.lower()) and f.lower().endswith(".wav")]
         if not produced:
@@ -1240,24 +1339,6 @@ def render_audio(project, out_path):
                 project.DeleteRenderJob(job)
             except Exception:
                 pass
-
-
-def restore_marks(tl, marks):
-    """Put back what GetMarkInOut reported before the render.
-
-    A type with both ends is set again; a type that had NO marks is cleared, since
-    the Deliver page may have set some. A type with only ONE end is left as
-    Deliver left it: SetMarkInOut cannot set a lone In or Out, and clearing it
-    would delete the one mark the user did have."""
-    for kind in ("video", "audio"):
-        m = marks.get(kind)
-        try:
-            if not m:
-                tl.ClearMarkInOut(kind)
-            elif m.get("in") is not None and m.get("out") is not None:
-                tl.SetMarkInOut(m["in"], m["out"], kind)
-        except Exception:
-            pass
 
 
 def not_yet(resolve, *args):

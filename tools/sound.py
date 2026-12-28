@@ -13,6 +13,9 @@ CHANCE_FRAME = 512 / float(RATE)
 SPEECH_ON, SPEECH_OFF = 0.3, 0.15
 SHORTEST_SILENCE, SHORTEST_SPEECH = 0.2, 0.1
 
+LOUD_STEP = 0.02
+SHOUT_NEAR_USUAL, CLEAN_BELOW_USUAL = 20.0, 35.0
+
 JOIN_GAP, JOIN_UP_TO = 0.8, 20.0
 LONGEST_STRETCH = 24.0
 
@@ -68,20 +71,43 @@ def speech_chances(samples):
     return np.asarray(get_vad_model()(padded)).reshape(-1)
 
 
-def speech_spans(chances):
+def spans_above(values, on, off, step):
     spans, start, quiet = [], None, None
-    for i, chance in enumerate(chances):
-        if chance >= SPEECH_ON:
+    for i, value in enumerate(values):
+        if value >= on:
             start, quiet = i if start is None else start, None
-        elif start is not None and chance < SPEECH_OFF:
+        elif start is not None and value < off:
             quiet = i if quiet is None else quiet
-            if (i - quiet) * CHANCE_FRAME >= SHORTEST_SILENCE:
-                if (quiet - start) * CHANCE_FRAME >= SHORTEST_SPEECH:
-                    spans.append((start * CHANCE_FRAME, quiet * CHANCE_FRAME))
+            if (i - quiet) * step >= SHORTEST_SILENCE:
+                if (quiet - start) * step >= SHORTEST_SPEECH:
+                    spans.append((start * step, quiet * step))
                 start = quiet = None
     if start is not None:
-        spans.append((start * CHANCE_FRAME, len(chances) * CHANCE_FRAME))
+        spans.append((start * step, len(values) * step))
     return spans
+
+
+def speech_spans(chances):
+    return spans_above(chances, SPEECH_ON, SPEECH_OFF, CHANCE_FRAME)
+
+
+def shouts(levels, spoken):
+    per = int(round(LOUD_STEP / HOP))
+    peaks = levels[:len(levels) // per * per].reshape(-1, per).max(axis=1)
+    already_heard = np.zeros(len(peaks), bool)
+    for start, end in spoken:
+        already_heard[max(0, int((start - MARGIN) / LOUD_STEP)):int((end + MARGIN) / LOUD_STEP) + 1] = True
+    if already_heard.all() or not already_heard.any():
+        return []
+    usual = np.percentile(peaks[already_heard], 60)
+    if np.median(peaks[~already_heard]) > usual - CLEAN_BELOW_USUAL:
+        return []
+    loud_enough = usual - SHOUT_NEAR_USUAL
+    return spans_above(np.where(already_heard, -np.inf, peaks), loud_enough, loud_enough, LOUD_STEP)
+
+
+def overlaps(span, others):
+    return any(start < span[1] and end > span[0] for start, end in others)
 
 
 def cut_where_quietest(chances, start, end):
@@ -97,9 +123,9 @@ def cut_where_quietest(chances, start, end):
     return parts + [(start, end)]
 
 
-def stretches(chances):
+def stretches(chances, spans):
     joined = []
-    for start, end in speech_spans(chances):
+    for start, end in sorted(spans):
         if joined and start - joined[-1][1] <= JOIN_GAP and end - joined[-1][0] <= JOIN_UP_TO:
             joined[-1] = (joined[-1][0], end)
         else:

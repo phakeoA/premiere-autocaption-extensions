@@ -68,7 +68,7 @@ def preview_textplus(a):
     # preview then shows the yellow word moving, which is the style's whole point.
     n = len(text.split())
     words = [round(t0 + k * a.seconds / n, 4) for k in range(n)]
-    item = {"text": text, "t0": t0, "t1": t0 + a.seconds, "words": words}
+    item = {"text": text, "t0": t0, "t1": t0 + a.seconds, "words": words, "voice": 0}
     voices = run_job.voices_in(a.voices)[:1]
     if voices:
         item.update(run_job.look_of(voices, 0))
@@ -76,7 +76,7 @@ def preview_textplus(a):
     with open(manifest, "w", encoding="utf-8") as fh:
         json.dump({"fps": a.fps, "target": "textplus", "template": a.template,
                    "style": style, "position": position, "items": [item],
-                   "voices": [resolve_host.PREVIEW] if voices else []},
+                   "voices": [resolve_host.PREVIEW]},
                   fh, ensure_ascii=False)
     sys.stdout.write(json.dumps({
         "manifest": manifest,

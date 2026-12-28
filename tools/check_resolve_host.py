@@ -288,14 +288,19 @@ def caption(start, length, marked=True):
     return Item(start, length, pool=None, comp=comp, name="Text+")
 
 
+PLACED_END, RENDER_END = "01:00:30:00", "01:02:00:00"
+NO_PLAYHEAD_ON = ("media", "fusion")
+SLIPS = {"lost": 2, "reads": 6}
+
+
 class Timeline(object):
     def __init__(self, fps="30", width=1080, height=1920, start=108000, minutes=2):
         self.fps, self.width, self.height = fps, width, height
         self.start, self.end = start, start + int(round(float(fps))) * 60 * minutes
         self.video, self.audio = {1: [], 2: []}, {1: []}
         self.locks, self.lock_log, self.tc = set(), [], "01:00:00:00"
-        self.mark_log = []
-        self.names, self.muted, self.stuck = {}, set(), False
+        self.marks, self.lost, self.slips_at, self.frozen = {"video": {}, "audio": {}}, 0, 0, False
+        self.names, self.muted, self.stuck, self.page = {}, set(), False, lambda: "edit"
 
     def GetName(self):
         return "Timeline 1"
@@ -332,7 +337,7 @@ class Timeline(object):
         return (kind, t) not in self.muted
 
     def SetTrackEnable(self, kind, t, on):
-        if not self.stuck:
+        if not self.stuck and self.page() != "deliver":
             (self.muted.discard if on else self.muted.add)((kind, t))
         return not self.stuck
 
@@ -369,14 +374,38 @@ class Timeline(object):
         return True
 
     def GetCurrentTimecode(self):
-        return self.tc
+        if self.slips_at:
+            self.slips_at -= 1
+            if not self.slips_at:
+                self.tc = RENDER_END
+        return None if self.page() in NO_PLAYHEAD_ON else self.tc
+
+    def SetCurrentTimecode(self, tc):
+        if self.page() in NO_PLAYHEAD_ON:
+            return False
+        if self.lost:
+            self.lost -= 1
+        elif not self.frozen:
+            self.tc = tc
+        return True
+
+    def left_after_a_render(self):
+        self.lost, self.slips_at = SLIPS["lost"], SLIPS["reads"]
+
+    def GetMarkInOut(self):
+        return {kind: dict(ends) for kind, ends in self.marks.items()}
 
     def SetMarkInOut(self, i, o, kind="all"):
-        self.mark_log.append(("set", kind, i, o))
+        if self.page() == "deliver" and kind != "all":
+            self.marks = {"video": {"in": i}, "audio": {"in": i}}
+            return False
+        for k in self.marks if kind == "all" else [kind]:
+            self.marks[k].update({end: at for end, at in (("in", i), ("out", o)) if at is not None})
         return True
 
     def ClearMarkInOut(self, kind="all"):
-        self.mark_log.append(("clear", kind))
+        for k in self.marks if kind == "all" else [kind]:
+            self.marks[k] = {}
         return True
 
 
@@ -397,7 +426,7 @@ class MediaPool(object):
     def __init__(self, tl, items, refuse=(), late=0, dead_batch=False):
         self.tl, self.root = tl, Folder(items)
         self.refuse, self.late, self.dead_batch = set(refuse), late, dead_batch
-        self.calls = 0
+        self.calls, self.to_edit = 0, lambda: None
 
     def GetRootFolder(self):
         return self.root
@@ -431,6 +460,9 @@ class MediaPool(object):
                         name=pool_item.GetName())
             row.append(item)
             out.append(item)
+            self.to_edit()
+            self.tl.tc = PLACED_END
+            self.tl.ClearMarkInOut()
         return out
 
 
@@ -438,6 +470,7 @@ class Project(object):
     def __init__(self, tl, pool):
         self.tl, self.pool = tl, pool
         self.presets, self.jobs, self.heard, self.renders = ["Audio Only"], [], [], 99
+        self.polls, self.jams, self.breaks, self.to_deliver = None, False, False, lambda: None
 
     def GetCurrentTimeline(self):
         return self.tl
@@ -452,13 +485,22 @@ class Project(object):
         return "Project"
 
     def IsRenderingInProgress(self):
-        return False
+        if self.polls is None:
+            return False
+        self.polls += 1
+        if self.polls == 4:
+            self.polls = None
+            with open(self.target, "wb"):
+                return False
+        return self.polls > 1
 
     def SaveAsNewRenderPreset(self, name):
+        self.to_deliver()
         self.presets.append(name)
         return True
 
     def LoadRenderPreset(self, name):
+        self.to_deliver()
         return name in self.presets
 
     def DeleteRenderPreset(self, name):
@@ -470,6 +512,7 @@ class Project(object):
 
     def SetRenderSettings(self, settings):
         self.settings = dict(settings)
+        self.tl.ClearMarkInOut()
         return True
 
     def AddRenderJob(self):
@@ -480,12 +523,15 @@ class Project(object):
         if len(self.heard) >= self.renders:
             return False
         self.heard.append([t for t in sorted(self.tl.audio) if self.tl.GetIsTrackEnabled("audio", t)])
-        name = os.path.join(self.settings["TargetDir"], self.settings["CustomName"] + ".wav")
-        with open(name, "wb"):
-            return True
+        self.target = os.path.join(self.settings["TargetDir"], self.settings["CustomName"] + ".wav")
+        self.polls, self.tl.stuck, self.tl.tc = 0, self.tl.stuck or self.jams, RENDER_END
+        return True
 
     def GetRenderJobStatus(self, job):
-        return {"JobStatus": "Complete"}
+        if self.polls is not None:
+            return {"JobStatus": "Rendering", "CompletionPercentage": 0}
+        return ({"JobStatus": "Failed", "CompletionPercentage": 40} if self.breaks else
+                {"JobStatus": "Complete", "CompletionPercentage": 100})
 
     def DeleteRenderJob(self, job):
         self.jobs.remove(job)
@@ -495,11 +541,15 @@ class Project(object):
 class Resolve(object):
     def __init__(self, project):
         self.project, self.page = project, "edit"
+        project.tl.page, project.to_deliver = lambda: self.page, lambda: self.OpenPage("deliver")
+        project.pool.to_edit = lambda: self.OpenPage("edit")
 
     def GetCurrentPage(self):
         return self.page
 
     def OpenPage(self, page):
+        if self.page == "deliver" and page != "deliver" and self.project.heard:
+            self.project.tl.left_after_a_render()
         self.page = page
         return True
 
@@ -670,13 +720,6 @@ def check_pure():
     ok(not rh.is_caption_item(False, False, True),
        "an UNMARKED Text+ (a title card, a caption made by hand) is never cleared")
 
-    tl = Timeline()
-    rh.restore_marks(tl, {"video": {"in": 10, "out": 99}})
-    ok(tl.mark_log == [("set", "video", 10, 99), ("clear", "audio")],
-       "marks: a full pair is set back, a type that had none is cleared: %s" % tl.mark_log)
-    tl = Timeline()
-    rh.restore_marks(tl, {"video": {"in": 10}, "audio": {"in": 10}})
-    ok(tl.mark_log == [], "a lone In mark is left alone, not cleared (SetMarkInOut cannot set it)")
 
 
 def lit(text, switches, frame):
@@ -846,6 +889,44 @@ def check_place_highlight(workdir):
 # 2. placement against the fake
 # ---------------------------------------------------------------------------
 
+def steady_view(tl):
+    spots = {tl.GetCurrentTimecode() for _ in range(2 * SLIPS["reads"])}
+    return spots.pop() if len(spots) == 1 else sorted(spots, key=str), tl.GetMarkInOut()
+
+
+def complaints(reply):
+    return [n for n in reply.get("notes", []) if "did not put the playhead" in n]
+
+
+def check_view(workdir):
+    rh.RENDER_POLL, rh.VIEW_POLL = 0.01, 0.002
+    rh.AFTER_RENDER, rh.AFTER_PLACING = rh.Settling(2, 0.05), rh.Settling(0.2, 0)
+    folder = os.path.join(workdir, "view")
+    jobs = (("placing", lambda resolve: rh.ac_place(resolve, manifest(workdir, ITEMS), -1)),
+            ("rendering the voices", lambda resolve: rh.ac_render_voices(resolve, folder, [1])),
+            ("rendering the timeline", lambda resolve: rh.ac_render_audio(resolve, folder + "/a.wav")))
+    marks = {"video": {"in": 10, "out": 99}, "audio": {"in": 20}}
+    tl = Timeline()
+    tl.marks = {"video": {"in": 1, "out": 5}, "audio": {"in": 1, "out": 5}}
+    rh.set_view(tl, ("01:00:00:00", {"video": (10, None), "audio": (None, None)}))
+    ok(tl.marks == {"video": {"in": 10}, "audio": {}}, "marks that were not there before are taken away again: %s" % tl.marks)
+    for name, job in jobs:
+        for page in ("edit", "color", "fusion", "deliver"):
+            tl, pool, resolve = two_voices()
+            tl.tc, resolve.page = "01:00:07:12", page
+            tl.marks = {kind: dict(ends) for kind, ends in marks.items()}
+            r = job(resolve)
+            left_on, resolve.page = resolve.page, "edit"
+            seen = steady_view(tl)
+            ok(r.get("ok") and not complaints(r) and left_on == page and seen == ("01:00:07:12", marks),
+               "%s from the %s page: page, playhead and marks are as before, also a lone In: %s %s %s"
+               % (name, page, r.get("error", "ok"), left_on, seen))
+        tl, pool, resolve = two_voices()
+        tl.tc, tl.frozen = "01:00:07:12", True
+        r = job(resolve)
+        ok(r.get("ok") and complaints(r), "%s: a playhead that will not go back is said, and is no error (known-bad)" % name)
+
+
 def check_place(workdir):
     tl, pool, resolve = world()
     r = rh.ac_place(resolve, manifest(workdir, ITEMS), -1)
@@ -953,6 +1034,9 @@ def check_place(workdir):
        and abs(sel.get("start", -1)) < 1e-9 and sel.get("kind") == "audio",
        "clip under the playhead: the audio clip, its trim from GetLeftOffset (%s)" % sel)
     ok(c.get("srtDir") == "D:/rec", "the .srt goes beside the footage")
+    picture = PoolItem("logo.png", {"Type": "Still", "File Path": "D:\\pics\\logo.png", "FPS": "30.000"}, "pic-1")
+    tl.video[1].insert(0, Item(107000, 150, pool=picture, name="logo.png"))
+    ok(rh.ac_context(resolve).get("srtDir") == "D:/rec", "...also when the timeline opens on a picture from another folder")
 
 
 WHITE, PINK, YELLOW = [1, 1, 1], [1, 0.41, 0.71], [1, 0.8667, 0]
@@ -986,15 +1070,61 @@ def voices_manifest(workdir, captions):
     return path, items
 
 
-def voice_preview(workdir):
+def preview_manifest(workdir, voices=None):
     folder = tempfile.mkdtemp(dir=workdir)
-    voices = os.path.join(folder, "voices.json")
-    with open(voices, "w", encoding="utf-8") as f:
-        json.dump(VOICES, f)
+    more = []
+    if voices:
+        more = ["--voices", os.path.join(folder, "voices.json")]
+        with open(more[1], "w", encoding="utf-8") as f:
+            json.dump(voices, f)
     out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "preview_clip.py"), "--target", "textplus",
                           "--template", "mp:tpl-1", "--width", "1080", "--height", "1920", "--font", "Arial Black",
-                          "--workdir", folder, "--at", "1", "--voices", voices], capture_output=True, text=True)
+                          "--workdir", folder, "--at", "1"] + more, capture_output=True, text=True)
     return json.loads(out.stdout)["manifest"]
+
+
+def texts_on(tl):
+    return {t: [it.comp.tool.inputs["StyledText"] for it in row] for t, row in tl.video.items() if t > 2}
+
+
+def check_tracks(workdir):
+    whole, by_voice = manifest(workdir, ITEMS), voices_manifest(workdir, [said(0, "WELL", 0.5, 1.2, True),
+                                                                          said(1, "NO WAY", 1.5, 2.2, True)])[0]
+    spoken = [i["text"] for i in ITEMS]
+    tl, pool, resolve = two_voices()
+    ok(rh.ac_context(resolve)["usualTrack"] == 1, "an empty track on top is the usual place for captions")
+    tl.DeleteTrack("video", 2)
+    ok(rh.ac_context(resolve)["usualTrack"] == -1, "with footage on top it is a new track")
+    tl.AddTrack("video")
+    rh.ac_place(resolve, by_voice, -1)
+    ok(rh.ac_context(resolve)["usualTrack"] == -1, "a voice's finished captions are never the usual place (known-bad)")
+    placed = rh.ac_place(resolve, whole, rh.ac_context(resolve)["usualTrack"])
+    ok(texts_on(tl) == {3: ["WELL"], 4: ["NO WAY"], 5: spoken}, "...so a run on the whole timeline leaves them: %s" % texts_on(tl))
+    ok(rh.ac_context(resolve)["usualTrack"] == placed["trackIndex"] == 4, "the whole timeline's own captions are, for its next run")
+    for name, usual in (("Video 5", 4), ("Subtitles, corrected", -1), ("Captions", 4)):
+        tl.names["video", 5] = name
+        ok(rh.ac_context(resolve)["usualTrack"] == usual, "captions on a track called %r: %s" % (name, "a new track is proposed" if usual < 0 else "replaced by the next run"))
+
+    preview = rh.ac_place(resolve, preview_manifest(workdir), 4)
+    ok(preview["track"] == "V6" and preview["trackIndex"] == -1 and texts_on(tl)[5] == spoken and len(tl.video[6]) == 1,
+       "a preview never lands on the chosen captions, it gets its own track: %s" % preview["track"])
+    ok(rh.ac_context(resolve)["usualTrack"] == 4, "...and is not taken for them")
+    tl.AddTrack("video")
+    again = rh.ac_place(resolve, manifest(workdir, ITEMS[:1]), 6)
+    ok(again.get("track") == "V6" and texts_on(tl) == {3: ["WELL"], 4: ["NO WAY"], 5: spoken, 6: spoken[:1]},
+       "the next run removes the preview and still finds a chosen track above it: %s" % texts_on(tl))
+    rh.ac_place(resolve, preview_manifest(workdir), -1)
+    onto = rh.ac_place(resolve, manifest(workdir, ITEMS[:2]), 6)
+    ok(onto.get("track") == "V7" and texts_on(tl)[7] == spoken[:2] and tl.GetTrackName("video", 7) == "Captions",
+       "with the preview itself chosen the captions go to a new track: %s" % onto.get("track"))
+
+
+def message_of(call, *args):
+    try:
+        call(*args)
+    except rh.HostError as e:
+        return str(e)
+    return ""
 
 
 def check_voices(workdir):
@@ -1004,6 +1134,7 @@ def check_voices(workdir):
        "context lists the audio tracks that hold sound, by their own names: %s" % sounds)
 
     folder = os.path.join(workdir, "voices")
+    rh.RENDER_POLL = 0.01
     r = rh.ac_render_voices(resolve, folder, [1, 3])
     project = resolve.project
     ok(r.get("ok") and project.heard == [[1], [3]] and [os.path.basename(p) for p in r["paths"]]
@@ -1018,6 +1149,12 @@ def check_voices(workdir):
     tl.stuck = True
     ok(raises(rh.ac_render_voices, resolve, folder, [1]) and len(project.heard) == 3,
        "tracks that will not mute stop the run: a mix is never captioned as one voice (known-bad)")
+    tl.stuck, project.renders, project.breaks = False, 99, True
+    ok("Failed" in message_of(rh.ac_render_voices, resolve, folder, [1]) and tl.muted == {("audio", 2)},
+       "a render that breaks off is an error, not a short voice, and the mutes come back")
+    project.breaks, project.jams = False, True
+    told = message_of(rh.ac_render_voices, resolve, folder, [1])
+    ok("audio track 3, 4" in told, "mutes that cannot be put back are named: %s" % told)
 
     talk = [said(0, "LOOK AT", 0.5, 1.2), said(0, "THIS", 1.2, 2.0, True), said(0, "WELL", 6.0, 6.5, True),
             said(1, "NO WAY", 1.5, 2.2), said(1, "REALLY", 2.2, 3.0, True), said(1, "YES", 4.0, 4.5, True)]
@@ -1055,7 +1192,7 @@ def check_voices(workdir):
     tl, pool, resolve = two_voices()
     rh.ac_place(resolve, path, -1)
     finished = tl.video[3] + tl.video[4]
-    previews = [rh.ac_place(resolve, voice_preview(workdir), -1) for _ in range(2)]
+    previews = [rh.ac_place(resolve, preview_manifest(workdir, VOICES), -1) for _ in range(2)]
     ok([r.get("track") for r in previews] == ["V5", "V5"] and len(tl.video[5]) == 1
        and tl.video[3] + tl.video[4] == finished,
        "a preview gets a track of its own and leaves finished captions alone: %s" % [r.get("track") for r in previews])
@@ -1204,9 +1341,11 @@ def main():
     workdir = tempfile.mkdtemp(prefix="autocaption_check_")
     try:
         check_pure()
+        check_view(workdir)
         check_place(workdir)
         check_place_highlight(workdir)
         check_voices(workdir)
+        check_tracks(workdir)
         check_manifests(workdir)
         check_bridge()
         check_pipe()

@@ -24,6 +24,10 @@ def heard_as(word):
     return SAME.get(spoken, spoken)
 
 
+def sound_alike(some, others):
+    return [heard_as(w) for w in some] == [heard_as(w) for w in others]
+
+
 def line_up(readings):
     slots = [[w] for w in readings[0]]
     for turn, words in enumerate(readings[1:], 1):

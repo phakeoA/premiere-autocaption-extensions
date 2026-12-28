@@ -11,7 +11,7 @@
 
   var out = { seen: SEEN };
   var steps = [
-    function () { out.opened = look(); out.sources = [].map.call(by('source').options, function (o) { return o.value; }); },
+    function () { out.opened = look(); out.chosen = by('track').value; out.sources = [].map.call(by('source').options, function (o) { return o.value; }); },
     function () {
       pick('source', 'voices');
       out.voices = look();
@@ -35,7 +35,7 @@
       by('go').click();
       out.running = { names: by('names').disabled, voice: by('voice1').disabled };
     },
-    function () { out.done = look(); out.after = { names: by('names').disabled, voice: by('voice1').disabled }; },
+    function () { out.done = look(); out.log = by('log').textContent; out.after = { names: by('names').disabled, voice: by('voice1').disabled }; },
     function () { by('preview').click(); },
     function () { loadContext(); },
     function () { out.again = [].map.call(voicePicks(), function (p) { return p.value; }); },

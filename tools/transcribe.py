@@ -76,6 +76,7 @@ def find_ffmpeg():
         return found
     local = os.environ.get("LOCALAPPDATA", "")
     guesses = [
+        os.path.join(PROJECT, "tools", "ffmpeg", "bin", "ffmpeg.exe"),
         # Shipped alongside some Windows Python installs.
         os.path.join(local, "Programs", "Python", "Python310", "ffmpeg", "bin", "ffmpeg.exe"),
         os.path.join(local, "Microsoft", "WinGet", "Links", "ffmpeg.exe"),
@@ -86,7 +87,8 @@ def find_ffmpeg():
         if g and os.path.isfile(g):
             return g
     raise RuntimeError(
-        "ffmpeg not found. Put it on PATH, or set AUTOCAPTION_FFMPEG to ffmpeg.exe.")
+        "ffmpeg not found. Put it on PATH, copy its bin folder into %s, or set "
+        "AUTOCAPTION_FFMPEG to ffmpeg.exe." % os.path.join(PROJECT, "tools", "ffmpeg"))
 
 
 # ⛔ EVERY child process started from here MUST go through run_quiet().

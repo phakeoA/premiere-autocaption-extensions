@@ -13,6 +13,7 @@ CLAUDE.md
 venv/
 models/
 temp/
+tools/ffmpeg/
 
 # ---- Python ------------------------------------------------------------------
 __pycache__/

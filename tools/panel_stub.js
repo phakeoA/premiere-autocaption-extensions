@@ -5,7 +5,9 @@ var SEEN = { hosts: [], jobs: [], previews: [], files: [] };
     ok: true, host: 'resolve', sequence: 'Edit 1', project: 'Test', fps: 60, width: 1920, height: 1080,
     duration: 60, projectPath: '', srtDir: 'C:/clips', selectedClip: null,
     tracks: [{ index: 0, name: 'V1', clips: 4, keep: 4, note: ' (4 clips, not captions: never cleared)' },
-             { index: 1, name: 'V2', clips: 0, keep: 0, note: ' (empty)' }],
+             { index: 1, name: 'V2', clips: 0, keep: 0, note: ' (empty)' },
+             { index: 2, name: 'V3 Ann captions', clips: 7, keep: 0, note: ' (7 captions, will be replaced)' }],
+    usualTrack: -1,
     sounds: [{ track: 1, name: 'Ann', on: 'V3', captions: 7 },
              { track: 2, name: 'Ben with a very long track name', on: '', captions: 0 },
              { track: 3, name: 'A3', on: '', captions: 0 }]
@@ -17,7 +19,7 @@ var SEEN = { hosts: [], jobs: [], previews: [], files: [] };
     acClearTrack: function () { return { ok: true, removed: 0, before: 0 }; },
     acRenderAudio: function (path) { return { ok: true, path: path }; },
     acRenderVoices: function (folder, tracks) {
-      return { ok: true, paths: tracks.map(function (t) { return folder + '/voice_' + t + '.wav'; }) };
+      return { ok: true, paths: tracks.map(function (t) { return folder + '/voice_' + t + '.wav'; }), notes: ['the mutes are odd'] };
     },
     acPlace: function (manifest, track) {
       return track < 0 ? { ok: true, placed: 7, track: 'V3 and V4', trackIndex: -1, notes: ['Ann: placed'] }

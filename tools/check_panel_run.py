@@ -69,6 +69,7 @@ def main():
     ok(not got.get("error") and not seen.get("error"), "no script error", got.get("error") or seen.get("error"))
     ok(got["sources"] == ["sequence", "selection", "voices"], "in Resolve the source can be the voice tracks", got["sources"])
     ok(got["opened"]["track"] and not got["opened"]["voices"], "at first the track list shows and the voices do not")
+    ok(got["chosen"] == "-1", "the track the host proposes is chosen, not the finished captions on top", got["chosen"])
     ok(got["voices"]["voices"] and not got["voices"]["track"] and got["voices"]["rows"] == 3,
        "voice tracks: one row for each audio track instead of the track list", got["voices"])
     ok(got["early"] == 0 and all("colour" in said for said in got["nobody"]),
@@ -91,6 +92,7 @@ def main():
     placed = [h["args"] for h in seen["hosts"] if h["call"] == "acPlace"]
     ok(placed[0][1] == -1 and "V3 and V4" in got["done"]["status"],
        "each voice goes to a track of its own, and the result stays readable after the run", got["done"])
+    ok("the mutes are odd" in got["log"], "what a render says about itself is in the log", got["log"][-300:])
     ok(preview.get("--voices", "").endswith("/voices.json"), "a preview shows the first voice's colour", preview)
     ok(got["again"] == ["white", "pink", ""] and got["kept"].get("Ann") == "white", "the colours are remembered by track name", got["again"])
     last = flags(seen["jobs"][-1])

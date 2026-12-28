@@ -37,7 +37,7 @@ editable graphic in the timeline — which is the entire point of the project.
 | **OS** | Windows. The DLL loading, font lookup and path handling are Windows-specific. |
 | **Python** | 3.12 |
 | **GPU** | NVIDIA with 4 GB of free VRAM for `large-v3`. With more free, the panel works in bigger batches (up to 12 GB). Without an NVIDIA card only the command line works, with `--device cpu`, far slower. |
-| **ffmpeg** | `ffmpeg` and `ffprobe` on `PATH`. |
+| **ffmpeg** | `ffmpeg` and `ffprobe` on `PATH`, or ffmpeg's `bin` folder copied into `tools/ffmpeg`. |
 | **Disk** | ~3 GB for Whisper, ~1 GB for the two extra models, ~2.3 GB for the virtual environment. |
 
 ---
@@ -137,19 +137,19 @@ What is different in Resolve:
   **Yellow-word look** sets every control for that style in one click: Arial Black at 6.3 %
   (68 px at 1080p), a 7 px black outline, the caption 87 % of the way down, the yellow word on,
   whole phrases in sentence case.
-- **Track** defaults to **New track on top**. The panel only ever clears clips it placed itself
-  (it marks each caption's comp); footage, effects, title cards and captions made any other way
-  are listed but cannot be picked.
-- **Source** is **Whole timeline** (its audio is rendered through the Deliver page, and your render
-  settings, page and In/Out marks are put back) or **Clip under playhead** (Resolve's API cannot
-  read the timeline selection).
+- **Track** defaults to **New track on top**, or to the track an earlier run made, if that is on top
+  and still called Captions. The panel only ever clears clips it placed itself (it marks each
+  caption's comp); footage, effects, title cards and captions made any other way are listed but
+  cannot be picked. A preview goes on a track of its own, which the next run takes away.
+- **Source** is **Whole timeline** (its audio is rendered through the Deliver page) or **Clip under
+  playhead** (Resolve's API cannot read the timeline selection). Your render settings, page,
+  playhead and In/Out marks are put back after a run.
 - **Source: Voice tracks, a colour each** is for recordings where every speaker has an audio track
   of their own. Give each voice a colour and leave game sound and music on **Not a voice**. The
   panel mutes the other audio tracks, renders one voice at a time and puts the mutes back. Each
   voice gets its own track of captions in its colour, named after its audio track, and the next run
   replaces that track. White captions light the spoken word in yellow, the other colours in white.
   When two people talk at once, the second one's caption moves up a row until the sentence ends.
-  A preview goes on a track of its own, which the next run takes away.
 - Size, outline and position work as in Premiere. Text+ units were measured from rendered frames:
   Size is the em as a share of the frame height, and the outline width is how far it reaches past
   the letters. A stock Text+ sits mid-frame, so an unstyled template is moved to 80 % of the way
@@ -185,7 +185,7 @@ the template's own value alone.
 
 **Preview at playhead** places a single caption at the playhead using the current settings and
 updates it as you move a slider. Premiere renders it, so it cannot misrepresent what **Generate**
-will produce. It lives on the owned track and is cleared by the next placement.
+will produce. In Premiere it lives on the owned track and is cleared by the next placement.
 
 Hit **Generate captions**. The `.srt` is written next to your `.prproj`; every temporary file is
 deleted afterwards, on success and on failure alike.
@@ -272,6 +272,9 @@ Votes settle a doubtful word first. The letter model then scores how well each c
 sound, and can overrule a narrow vote. The same model gives the time of each letter, and the word is
 stretched to where its sound rises out of the background and sinks back into it.
 
+Speech detection passes over a single shouted word now and then. On a clean voice track such short
+loud sounds are listened to as well, and count only when both speech models hear the same word.
+
 ## Measured performance
 
 Scored against captions corrected by hand, on a nine-minute gaming video with two voices and a list
@@ -279,8 +282,8 @@ of names:
 
 | Recording | Wrong words | Whisper alone | Word starts off by (median) | Whisper alone |
 |---|---|---|---|---|
-| A person, on a track of their own | 3.6% | 8.8% | 0.007 s | 0.103 s |
-| A synthetic voice, on its own track | 2.3% | 2.6% | 0.003 s | 0.137 s |
+| A person, on a track of their own | 3.4% | 8.8% | 0.007 s | 0.103 s |
+| A synthetic voice, on its own track | 2.0% | 2.6% | 0.003 s | 0.137 s |
 | The finished mix, with game sound | 4.2% | 9.1% | 0.013 s | 0.137 s |
 
 Those captions were timed with the same kind of letter model, which flatters the times. A Windows
@@ -323,12 +326,10 @@ not been timed on a smaller card yet. Whisper alone ran at 4.6–4.8× realtime 
   where it overshoots past 100%. It is back to full sharpness once the pop settles.
 - **Undo pop-in with Remove, not Ctrl+Z.** Premiere records every keyframe as its own undo
   step, so one run leaves hundreds of them. **Remove** reverses the whole run in one click.
-- **The Resolve side is newer and less tested than the Premiere side.** Placing captions, the
-  yellow word and the text measurements were checked on a running Resolve Studio 21.0.2 through its
-  scripting API, and the panel has run in Resolve's own Electron in an automated check. Not yet
-  confirmed by hand: a full run from the panel window inside Resolve, the whole-timeline audio
-  render and the voice tracks. Those have only run against the simulated Resolve in
-  `tools/check_resolve_host.py`.
+- **The Resolve side is newer and less tested than the Premiere side.** A nine-minute run on the
+  voice tracks, a short one on the whole timeline and the preview were checked in Resolve Studio
+  21.0.2, with a script pressing the panel's buttons. Nobody has worked with the panel by hand
+  inside Resolve yet.
 - **Premiere 14.x only.** Later versions moved the caption APIs; this panel does not attempt to
   support them.
 

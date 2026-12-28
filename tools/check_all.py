@@ -42,7 +42,7 @@ WHAT_EACH_COVERS = {
     "check_style_mogrt.py": "the bake layer writes the bytes it means to",
     "check_caption_fit.py": "no caption is wider than its template's box",
     "check_timing.py": "no caption appears before the voice it belongs to",
-    "check_words.py": "votes, letter timing, names, capitals, stars and line breaks, "
+    "check_words.py": "votes, letter timing, names, capitals, stars, line breaks and lone shouts, "
                       "on made-up sound",
     "check_listening.py": "a spoken test text comes back with its words, times and name "
                           "right (SKIPs without the extra models)",

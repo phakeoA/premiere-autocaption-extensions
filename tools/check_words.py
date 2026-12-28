@@ -1,5 +1,8 @@
 import os
 import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
 
 import numpy as np
 
@@ -7,8 +10,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import chunk as chunker              # noqa: E402
 import letters                       # noqa: E402
+import listen                        # noqa: E402
 import phrasing                      # noqa: E402
 import sound                         # noqa: E402
+import transcribe                    # noqa: E402
 import voting                        # noqa: E402
 import word_times                    # noqa: E402
 import wording                       # noqa: E402
@@ -122,6 +127,43 @@ def check_times():
     ok([w["w"] for w in mixed] == ["a", "b"] and mixed[0]["t1"] == 1.0, "words come in order and never overlap", mixed)
 
 
+def recording(*loud, seconds=12.0, background=-90.0):
+    levels = np.full(int(seconds / sound.HOP), background)
+    for start, end, level in loud:
+        levels[int(start / sound.HOP):int(end / sound.HOP)] = level
+    return levels
+
+
+def check_shouts():
+    talk, shout, thump = (1.0, 3.0, -17.0), (5.0, 5.3, -15.0), (8.0, 8.3, -20.0)
+    found = sound.shouts(recording(talk, shout, thump), [(1.0, 3.0)])
+    ok([(round(a, 2), round(b, 2)) for a, b in found] == [(5.0, 5.3), (8.0, 8.3)],
+       "a short loud sound that the voice detection missed is found", found)
+    for what, levels in (("a click", recording(talk, (5.0, 5.05, -15.0))), ("a soft breath", recording(talk, (5.0, 5.4, -45.0))),
+                         ("a shout in a full mix", recording(talk, shout, background=-30.0)), ("silence", recording())):
+        found = sound.shouts(levels, [(1.0, 3.0)])
+        ok(found == [], "%s is not taken for a word" % what, found)
+    near = sound.shouts(recording(talk, (3.1, 3.24, -15.0)), [(1.0, 3.0)])
+    ok(near == [], "what is already heard with its neighbour is not heard twice", near)
+
+    chances = np.zeros(int(12.0 / sound.CHANCE_FRAME) + 1)
+    chances[int(1.0 / sound.CHANCE_FRAME):int(3.0 / sound.CHANCE_FRAME)] = 0.9
+    heard = sound.Sound(np.zeros(12 * sound.RATE, np.float32), np.zeros(15 * sound.RATE, np.float32), recording(talk, shout, thump))
+    texts, context = ["Hello there", "Stop!", "Thanks for watching."], []
+    ear = mock.Mock(is_ordinary=lambda w: True, names_that_fit=list, hint_of=lambda names: [], write_down=lambda *a: texts)
+    ear.hints_with_context = lambda hint, around: context.extend(around)
+    listener = listen.Listener.__new__(listen.Listener)
+    listener.names, listener.whisper, listener.pool = [], ear, ThreadPoolExecutor(2)
+    listener.second_opinion = lambda sounds: ["hello there", "stop", ""]
+    listener.letter_odds = lambda sounds: [odds_of(("HELLO", 40, 60), ("THERE", 90, 110)), odds_of(("STOP", 38, 50)),
+                                             odds_of(("THANKS", 30, 36), ("FOR", 40, 43), ("WATCHING", 47, 56))]
+    with mock.patch.object(sound, "extract", return_value=heard), mock.patch.object(sound, "speech_chances", return_value=chances):
+        words, _ = listener.listen("a.wav", ".", lambda share, text: None)
+    ok([w["w"] for w in words] == ["Hello", "there", "Stop!"] and abs(words[2]["t0"] - 5.0) < 0.03,
+       "a shout counts when both speech models hear the same word, a thump does not", words)
+    ok(context == ["Hello there", "", ""], "neither of them is used as context for the other lines", context)
+
+
 def words_from(text, step=0.3, length=0.28, pauses=()):
     words, at = [], 0.0
     for k, w in enumerate(text.split()):
@@ -163,12 +205,25 @@ def check_grouping():
     ok(made[0]["text"] == "WHAT THE F*** IS THIS", "stars are part of the text that is measured and shown", made[0]["text"])
 
 
+def check_ffmpeg():
+    with tempfile.TemporaryDirectory() as home:
+        own = os.path.join(home, "tools", "ffmpeg", "bin", "ffmpeg.exe")
+        os.makedirs(os.path.dirname(own))
+        open(own, "wb").close()
+        with mock.patch.object(transcribe, "PROJECT", home), mock.patch("shutil.which", return_value=None), \
+                mock.patch.dict(os.environ, AUTOCAPTION_FFMPEG=""):
+            found = transcribe.find_ffmpeg()
+    ok(found == own, "ffmpeg in the add-on's own folder is found without any setting", found)
+
+
 def main():
+    check_ffmpeg()
     check_spoken_forms()
     check_alignment()
     check_votes()
     check_wording()
     check_times()
+    check_shouts()
     check_grouping()
     print("\n%d passed, %d failed" % (sum(results), len(results) - sum(results)))
     return 0 if all(results) else 1

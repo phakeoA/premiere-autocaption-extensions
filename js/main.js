@@ -508,6 +508,7 @@ function renderVoices(voices, workdir) {
   return host('acRenderVoices(' + JSON.stringify(workdir) + ', ' + JSON.stringify(tracks) + ')')
     .then(function (r) {
       if (!r.ok) throw new Error(r.error);
+      sayNotes(r);
       for (var i = 0; i < voices.length; i++) voices[i].media = r.paths[i];
       return writeVoices(voices, workdir);
     });
@@ -549,13 +550,10 @@ function loadContext() {
       track.appendChild(o);
     }
     if (RESOLVE) {
-      /* The top track if it holds nothing the panel may not clear (empty, or
-         its own captions); else a new one. ⚠️ Setting a select's value picks a
-         DISABLED option too, so the match is made by hand and a disabled
-         track -- even the one a run just used -- falls back to a new track. */
-      var top = c.tracks[c.tracks.length - 1];
-      var want = preferTrack !== null ? String(preferTrack)
-               : (top && !top.keep ? String(top.index) : '-1');
+      /* ⚠️ Setting a select's value picks a DISABLED option too, so the match is
+         made by hand and a disabled track -- even the one a run just used --
+         falls back to a new track. */
+      var want = String(preferTrack !== null ? preferTrack : c.usualTrack);
       track.value = '-1';
       for (var k = 0; k < track.options.length; k++) {
         if (track.options[k].value === want && !track.options[k].disabled) track.value = want;
@@ -697,8 +695,7 @@ var previewTimer = null;
 var previewLive = false;
 
 /* Resolve may have made the track a placement used ("New track on top").
-   Pointing the selector at it keeps the next preview or Generate on the SAME
-   track, instead of stacking a fresh one per slider move. */
+   Pointing the selector at it keeps the next Generate on the SAME track. */
 function adoptTrack(r) {
   if (!RESOLVE || !(r.trackIndex >= 0)) return;
   preferTrack = r.trackIndex;
@@ -1271,6 +1268,7 @@ function startGenerate() {
     media = host('acRenderAudio(' + JSON.stringify(workdir + '/mixdown.wav') + ')')
       .then(function (r) {
         if (!r.ok) throw new Error(r.error);
+        sayNotes(r);
         return r.path;
       });
   } else if (byVoice()) {
